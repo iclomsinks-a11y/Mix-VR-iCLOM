@@ -1,0 +1,870 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { createDiminishedCountertopMaterial } from '../shaders/diminishedInpaintShader';
+import {
+  build40mmUndermountCutoutGeometry,
+  buildVerticalBacksplashInpaintGeometry
+} from './CountertopCutoutMesh';
+
+export interface SheetPBRPreset {
+  id: string;
+  name: string;
+  color: string;
+  metalness: number;
+  roughness: number;
+  mimicLiveCountertop?: boolean;
+}
+
+export const SHEET_FINISH_PRESETS: SheetPBRPreset[] = [
+  { id: 'mimic-live', name: 'Mimetizar Encimera Real', color: '#cfc9bf', metalness: 0.03, roughness: 0.24, mimicLiveCountertop: true },
+  { id: 'negro-marquina', name: 'Mármol Negro Marquina', color: '#1b1c20', metalness: 0.04, roughness: 0.16 },
+  { id: 'blanco-calacatta', name: 'Cuarzo Blanco Calacatta', color: '#eceae4', metalness: 0.02, roughness: 0.18 },
+  { id: 'inox-cepillado', name: 'Acero Inox Cepillado', color: '#bfc5cc', metalness: 0.92, roughness: 0.28 },
+  { id: 'granito-arena', name: 'Granito Arena Cálido', color: '#c4b39b', metalness: 0.05, roughness: 0.26 },
+  { id: 'roble-natural', name: 'Roble Natural Mate', color: '#946d49', metalness: 0.0, roughness: 0.58 }
+];
+
+export type FocusInteractionMode = 'placement' | 'faucet';
+
+export interface EngineCallbacks {
+  onLoaded?: () => void;
+  onBackgroundCleanTap?: () => void;
+  onKinematicsSync?: (state: {
+    isOpen: boolean;
+    spoutAngle: number;
+    leftCrankAngle: number;
+    rightCrankAngle: number;
+    waterFlow: number;
+  }) => void;
+}
+
+const EXCLUDED_COUNTERTOP_TOKENS = [
+  'countertop 2020piece1',
+  'countertop 2020piece 2',
+  'countertop_2020piece1',
+  'countertop_2020piece_2',
+  'countertop 2022piece1',
+  'countertop 2022piece 2',
+  'encimera_con_mueble',
+  'mueble iclom'
+];
+
+function isExcludedCountertop(name: string): boolean {
+  const norm = name.replace(/_/g, ' ').toLowerCase().trim();
+  return EXCLUDED_COUNTERTOP_TOKENS.some((token) => norm.includes(token.replace(/_/g, ' ')));
+}
+
+/**
+ * Motor 3D WebAR + Diminished Reality a 60 FPS (0 alocaciones por frame en el bucle de render).
+ * Coordina la limpieza de encimera/pared, el hueco bajo encimera con canto vertical de 40 mm,
+ * el ensamblaje GLB FULL ASSEMBLY RC35 2022 (excluyendo countertops), las láminas PBR, grifería, agua y Antes/Después.
+ */
+export class iCLOMWebAREngine {
+  private container: HTMLElement;
+  private callbacks: EngineCallbacks;
+
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+
+  private anchorGroup = new THREE.Group();
+  private assemblyOffsetGroup = new THREE.Group();
+  private diminishedGroup = new THREE.Group();
+
+  private inpaintMaterial: THREE.ShaderMaterial;
+  private videoTexture: THREE.VideoTexture | null = null;
+  private videoElement: HTMLVideoElement | null = null;
+
+  private dirLight: THREE.DirectionalLight;
+  private hemiLight: THREE.HemisphereLight;
+  private shadowCatcherMesh: THREE.Mesh;
+
+  // Piezas localizadas del ensamblaje GLB
+  private sink2020Obj: THREE.Object3D | null = null;
+  private doorPivot: THREE.Object3D | null = null;
+  private spoutPivot: THREE.Object3D | null = null;
+  private leftLeverPivot: THREE.Object3D | null = null;
+  private rightLeverPivot: THREE.Object3D | null = null;
+
+  private sheetV1Materials: THREE.MeshStandardMaterial[] = [];
+  private sheetV2Materials: THREE.MeshStandardMaterial[] = [];
+  private sheetV1MimicLive = false;
+  private sheetV2MimicLive = false;
+
+  // Simulación de agua realista hacia el interior de 2020sink (-40 mm)
+  private waterStreamMesh: THREE.Mesh | null = null;
+  private waterRippleMesh: THREE.Mesh | null = null;
+  private waterMaterial: THREE.MeshPhysicalMaterial | null = null;
+
+  // Estado cinemático pre-alocado (0 GC en bucle animate)
+  private isOpenTarget = false;
+  private currentDoorAngle = 0; // 0° = cerrado enrasado continuo, 90° = abierto vertical
+  private targetDoorAngle = 0;
+
+  private currentSpoutAngle = 0; // 0° = plegado, 90° = desplegado sobre cubeta, permite giro lateral
+  private targetSpoutAngle = 0;
+
+  private currentLeftCrank = 0; // 0°..90° (Agua caliente)
+  private targetLeftCrank = 0;
+
+  private currentRightCrank = 0; // 0°..90° (Agua fría)
+  private targetRightCrank = 0;
+
+  private currentWaterFlow = 0;
+  private focusMode: FocusInteractionMode = 'placement';
+  private isShowingAfterICLOM = true;
+
+  // Buffers pre-alocados para raycasting y gestos táctiles sin GC
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointerNDC = new THREE.Vector2();
+  private readonly countertopMathPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private readonly planeHitPoint = new THREE.Vector3();
+  private readonly tempColor = new THREE.Color();
+
+  // Estimación de luz real desde vídeo AR (muestreo ligero cada 20 frames)
+  private lightCanvas: HTMLCanvasElement;
+  private lightCtx: CanvasRenderingContext2D | null;
+  private frameCounter = 0;
+
+  // Control de punteros / gestos multitáctiles
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private dragMode: 'none' | 'placement' | 'spout' | 'crankLeft' | 'crankRight' | 'orbit' = 'none';
+  private prevPointerX = 0;
+  private prevPointerY = 0;
+  private prevTwoFingerAngle = 0;
+  private wasTwoFinger = false;
+  private downTimestamp = 0;
+  private downX = 0;
+  private downY = 0;
+  private hit3DOnDown = false;
+
+  // Ángulos de cámara suaves para inspección en modo estudio
+  private camOrbitYaw = 0;
+  private camOrbitPitch = 0.62;
+  private camDistance = 1.02;
+
+  private rafId = 0;
+  private lastFrameTime = performance.now();
+  private disposed = false;
+
+  constructor(container: HTMLElement, callbacks: EngineCallbacks = {}) {
+    this.container = container;
+    this.callbacks = callbacks;
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(
+      46,
+      Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
+      0.02,
+      25
+    );
+    this.updateCameraPose();
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance'
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(container.clientWidth, container.clientHeight);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(this.renderer.domElement);
+
+    // Iluminación ambiental + direccional con sombras reales sobre la encimera reconstruida
+    this.hemiLight = new THREE.HemisphereLight(0xf6f8ff, 0x3b3834, 1.25);
+    this.scene.add(this.hemiLight);
+
+    this.dirLight = new THREE.DirectionalLight(0xfffaf0, 1.85);
+    this.dirLight.position.set(0.55, 1.45, 0.65);
+    this.dirLight.castShadow = true;
+    this.dirLight.shadow.mapSize.set(1024, 1024);
+    this.dirLight.shadow.camera.near = 0.1;
+    this.dirLight.shadow.camera.far = 4.5;
+    const d = 0.75;
+    this.dirLight.shadow.camera.left = -d;
+    this.dirLight.shadow.camera.right = d;
+    this.dirLight.shadow.camera.top = d;
+    this.dirLight.shadow.camera.bottom = -d;
+    this.dirLight.shadow.bias = -0.0005;
+    this.scene.add(this.dirLight);
+
+    const fillLight = new THREE.DirectionalLight(0xdcebff, 0.55);
+    fillLight.position.set(-0.6, 0.8, -0.4);
+    this.scene.add(fillLight);
+
+    this.inpaintMaterial = createDiminishedCountertopMaterial(null);
+
+    // Receptor de sombras de contacto URP/WebGL a ras de encimera (y = 0.0005 m)
+    const shadowGeo = new THREE.PlaneGeometry(1.8, 1.4);
+    shadowGeo.rotateX(-Math.PI / 2);
+    this.shadowCatcherMesh = new THREE.Mesh(
+      shadowGeo,
+      new THREE.ShadowMaterial({ opacity: 0.28 })
+    );
+    this.shadowCatcherMesh.position.y = 0.0004;
+    this.shadowCatcherMesh.receiveShadow = true;
+    this.diminishedGroup.add(this.shadowCatcherMesh);
+
+    this.anchorGroup.add(this.diminishedGroup);
+    this.anchorGroup.add(this.assemblyOffsetGroup);
+    this.scene.add(this.anchorGroup);
+
+    // Canvas miniatura 16x16 pre-alocado para AR Light Estimation sin GC
+    this.lightCanvas = document.createElement('canvas');
+    this.lightCanvas.width = 16;
+    this.lightCanvas.height = 16;
+    this.lightCtx = this.lightCanvas.getContext('2d', { willReadFrequently: true });
+
+    this.bindEvents();
+    void this.loadModularAssemblyAndBuild40mmCutout();
+    this.startLoop();
+  }
+
+  private updateCameraPose(): void {
+    const x = Math.sin(this.camOrbitYaw) * Math.cos(this.camOrbitPitch) * this.camDistance;
+    const y = Math.sin(this.camOrbitPitch) * this.camDistance;
+    const z = Math.cos(this.camOrbitYaw) * Math.cos(this.camOrbitPitch) * this.camDistance;
+    this.camera.position.set(x, y, z);
+    this.camera.lookAt(0, -0.03, 0);
+  }
+
+  /**
+   * Conecta el stream de vídeo trasero en directo del teléfono (iOS Safari / Android Chrome)
+   * al shader de Diminished Reality Inpainting para muestrear en tiempo real la encimera del usuario.
+   */
+  public attachLiveCameraVideo(videoEl: HTMLVideoElement | null): void {
+    this.videoElement = videoEl;
+    if (this.videoTexture) {
+      this.videoTexture.dispose();
+      this.videoTexture = null;
+    }
+
+    if (videoEl) {
+      const tex = new THREE.VideoTexture(videoEl);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      this.videoTexture = tex;
+      this.inpaintMaterial.uniforms.uCameraTex.value = tex;
+      this.inpaintMaterial.uniforms.uHasLiveCamera.value = 1.0;
+    } else {
+      this.inpaintMaterial.uniforms.uCameraTex.value = null;
+      this.inpaintMaterial.uniforms.uHasLiveCamera.value = 0.0;
+    }
+  }
+
+  /**
+   * Equivalente Web de iCLOMAssemblyLoader.cs + CountertopCutoutGenerator.cs:
+   * Carga desde /models/GLB FULL ASSEMBLY RC35 2022/ omitiendo countertop 2020piece1 y countertop 2020piece 2,
+   * encastra 2020sink a -40 mm (-0.04 m) y genera proceduralmente el canto vertical interior de 40 mm.
+   */
+  private async loadModularAssemblyAndBuild40mmCutout(): Promise<void> {
+    const baseUrl = '/models/GLB FULL ASSEMBLY RC35 2022';
+    let filesToLoad: string[] = ['iclom_rc35_MASTER_2026_definitivo.glb'];
+
+    try {
+      const res = await fetch(`${baseUrl}/assembly_manifest.json`);
+      if (res.ok) {
+        const data = (await res.json()) as { files?: string[] };
+        if (Array.isArray(data.files) && data.files.length > 0) {
+          const allowed = data.files.filter((f) => !isExcludedCountertop(f));
+          const master = allowed.find((f) => f.toLowerCase().includes('master_2026'));
+          filesToLoad = master ? [master] : allowed;
+        }
+      }
+    } catch {
+      // Usa archivo maestro por defecto si el manifiesto no responde
+    }
+
+    const draco = new DRACOLoader();
+    draco.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+    const loader = new GLTFLoader();
+    loader.setDRACOLoader(draco);
+
+    const matStoneV1 = new THREE.MeshStandardMaterial({
+      name: 'iCLOM_SheetV1_PBR',
+      color: new THREE.Color('#1b1c20'),
+      metalness: 0.04,
+      roughness: 0.16
+    });
+
+    const matSheetV2 = new THREE.MeshStandardMaterial({
+      name: 'iCLOM_SheetV2_PBR',
+      color: new THREE.Color('#26282e'),
+      metalness: 0.12,
+      roughness: 0.22
+    });
+
+    const matCncInox = new THREE.MeshStandardMaterial({
+      name: 'iCLOM_CNC_Inox',
+      color: new THREE.Color('#d2d7dd'),
+      metalness: 0.92,
+      roughness: 0.22
+    });
+
+    this.sheetV1Materials = [matStoneV1];
+    this.sheetV2Materials = [matSheetV2];
+
+    for (const fileName of filesToLoad) {
+      if (isExcludedCountertop(fileName)) continue;
+
+      const gltf = await loader.loadAsync(`${baseUrl}/${encodeURIComponent(fileName)}`);
+      const root = gltf.scene;
+
+      // Eliminamos cualquier nodo interno countertop 2020piece1 / countertop 2020piece 2 / countertop 2022piece
+      const toRemove: THREE.Object3D[] = [];
+      root.traverse((obj) => {
+        if (isExcludedCountertop(obj.name)) {
+          toRemove.push(obj);
+        }
+      });
+      for (const rem of toRemove) {
+        rem.removeFromParent();
+      }
+
+      root.traverse((obj) => {
+        const lower = obj.name.toLowerCase();
+        if (!this.sink2020Obj && lower.includes('2020sink')) {
+          this.sink2020Obj = obj;
+        }
+        if (obj.name === 'DOOR_PIVOT' || lower === 'sheet_v1') {
+          this.doorPivot = obj;
+        }
+        if (obj.name === 'SPOUT_PIVOT' || lower === 'faucet') {
+          this.spoutPivot = obj;
+        }
+        if (obj.name === 'LEFT_LEVER_PIVOT' || lower === 'crank_left') {
+          this.leftLeverPivot = obj;
+        }
+        if (obj.name === 'RIGHT_LEVER_PIVOT' || lower === 'crank_right') {
+          this.rightLeverPivot = obj;
+        }
+
+        if (obj instanceof THREE.Mesh) {
+          const srcMatName = ((obj.material as THREE.Material)?.name || '').toLowerCase();
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+
+          if (
+            srcMatName.includes('stone_cover') ||
+            srcMatName.includes('door_panel') ||
+            lower.includes('stonechassis') ||
+            lower.includes('sheet v1')
+          ) {
+            obj.material = matStoneV1;
+          } else if (
+            srcMatName.includes('sheet_glass') ||
+            srcMatName.includes('sheet_graphics') ||
+            lower.includes('sheetv2') ||
+            lower.includes('sheet for 5mm')
+          ) {
+            obj.material = matSheetV2;
+          } else {
+            obj.material = matCncInox;
+          }
+        }
+      });
+
+      this.assemblyOffsetGroup.add(root);
+    }
+
+    draco.dispose();
+
+    // Ponemos la puerta temporalmente cerrada (0° -> +90° en X sobre DOOR_PIVOT) para medir la cota exacta de enrasado
+    this.applyRigidKinematics(0, 0, 0, 0);
+    this.assemblyOffsetGroup.updateMatrixWorld(true);
+
+    // Centramos horizontalmente sobre 2020sink y enrasamos la cara superior cerrada con y = 0.000 m
+    let cutoutHalfX = 0.274;
+    let cutoutHalfZ = 0.1985;
+
+    if (this.sink2020Obj) {
+      const sinkBox = new THREE.Box3().setFromObject(this.sink2020Obj);
+      const sinkCenter = sinkBox.getCenter(new THREE.Vector3());
+      const sinkSize = sinkBox.getSize(new THREE.Vector3());
+
+      // Medimos cota superior de las láminas cerradas para que queden exactamente a ras (y = 0)
+      let topFlushY = sinkBox.max.y + 0.04;
+      if (this.doorPivot) {
+        const doorBox = new THREE.Box3().setFromObject(this.doorPivot);
+        topFlushY = doorBox.max.y;
+      }
+
+      this.assemblyOffsetGroup.position.set(-sinkCenter.x, -topFlushY, -sinkCenter.z);
+      this.assemblyOffsetGroup.updateMatrixWorld(true);
+
+      // Verificamos que 2020sink quede encastrado exactamente a -40 mm (-0.04 m) bajo la superficie y = 0.000 m
+      const adjustedSinkBox = new THREE.Box3().setFromObject(this.sink2020Obj);
+      const desiredSinkTopY = -0.04; // -40 mm exactos bajo encimera
+      const sinkDeltaY = desiredSinkTopY - adjustedSinkBox.max.y;
+      if (Math.abs(sinkDeltaY) > 0.0005 && Math.abs(sinkDeltaY) < 0.08) {
+        this.sink2020Obj.position.y += sinkDeltaY;
+      }
+
+      // Contorno exacto del hueco interior de 2020sink descontando el ala de montaje bajo encimera (21 mm)
+      cutoutHalfX = Math.max(0.18, sinkSize.x * 0.5 - 0.021);
+      cutoutHalfZ = Math.max(0.14, sinkSize.z * 0.5 - 0.021);
+    }
+
+    // Generamos la malla procedural de encimera limpia + canto vertical interior de 40 mm (0.04 m) con R32 mm
+    const cutoutGeo = build40mmUndermountCutoutGeometry({
+      halfWidthX: cutoutHalfX,
+      halfDepthZ: cutoutHalfZ,
+      centerX: 0,
+      centerZ: 0,
+      thicknessMeters: 0.04,
+      cornerRadiusMeters: 0.032
+    });
+
+    const cutoutMesh = new THREE.Mesh(cutoutGeo, this.inpaintMaterial);
+    cutoutMesh.receiveShadow = true;
+    cutoutMesh.renderOrder = 1;
+    this.diminishedGroup.add(cutoutMesh);
+
+    // Parche vertical trasero de salpicadero limpio para borrar el cuerpo vertical del grifo viejo frente a la pared
+    const wallGeo = buildVerticalBacksplashInpaintGeometry(0.84, 0.46);
+    const wallMesh = new THREE.Mesh(wallGeo, this.inpaintMaterial);
+    wallMesh.position.set(0, 0, -(cutoutHalfZ + 0.14));
+    wallMesh.renderOrder = 1;
+    this.diminishedGroup.add(wallMesh);
+
+    // Configuramos chorro laminar realista saliendo del aireador M24x1 del caño hacia el fondo de 2020sink (-40mm)
+    this.setupWaterSimulation();
+
+    this.callbacks.onLoaded?.();
+  }
+
+  private setupWaterSimulation(): void {
+    if (!this.spoutPivot) return;
+
+    const waterDropLength = 0.265; // Llega al fondo interior de 2020sink encastrado a -40 mm
+    const streamGeo = new THREE.CylinderGeometry(0.0065, 0.0046, waterDropLength, 20, 8, true);
+    streamGeo.translate(0, -waterDropLength * 0.5, 0);
+
+    this.waterMaterial = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color('#dff4ff'),
+      transparent: true,
+      opacity: 0.68,
+      roughness: 0.05,
+      metalness: 0.04,
+      transmission: 0.62,
+      ior: 1.333,
+      side: THREE.DoubleSide
+    });
+
+    this.waterStreamMesh = new THREE.Mesh(streamGeo, this.waterMaterial);
+    this.waterStreamMesh.position.set(-0.0003, -0.0115, 0.191);
+    this.waterStreamMesh.visible = false;
+    this.spoutPivot.add(this.waterStreamMesh);
+
+    const rippleGeo = new THREE.RingGeometry(0.008, 0.042, 28);
+    rippleGeo.rotateX(-Math.PI / 2);
+    this.waterRippleMesh = new THREE.Mesh(
+      rippleGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xe6f7ff,
+        transparent: true,
+        opacity: 0.42,
+        side: THREE.DoubleSide
+      })
+    );
+    this.waterRippleMesh.position.set(-0.0003, -waterDropLength - 0.008, 0.191);
+    this.waterRippleMesh.visible = false;
+    this.spoutPivot.add(this.waterRippleMesh);
+  }
+
+  private applyRigidKinematics(
+    doorDeg: number,
+    spoutDeg: number,
+    leftLeverDeg: number,
+    rightLeverDeg: number
+  ): void {
+    if (this.doorPivot) {
+      this.doorPivot.rotation.set(((90 - doorDeg) * Math.PI) / 180, 0, 0);
+    }
+    if (this.spoutPivot) {
+      this.spoutPivot.rotation.set(0, ((90 - spoutDeg) * Math.PI) / 180, 0);
+    }
+    if (this.leftLeverPivot) {
+      this.leftLeverPivot.rotation.set(0, 0, (leftLeverDeg * Math.PI) / 180);
+    }
+    if (this.rightLeverPivot) {
+      this.rightLeverPivot.rotation.set(0, 0, (-rightLeverDeg * Math.PI) / 180);
+    }
+  }
+
+  private startLoop(): void {
+    const tick = (now: number) => {
+      if (this.disposed) return;
+      this.rafId = requestAnimationFrame(tick);
+
+      const dt = Math.min((now - this.lastFrameTime) / 1000, 0.05);
+      this.lastFrameTime = now;
+      this.frameCounter++;
+
+      // Interpolación suave de apertura/cierre, caño y manillas (0 alocaciones)
+      const doorSpeed = 4.6 * dt;
+      const partSpeed = 10.5 * dt;
+
+      this.currentDoorAngle += (this.targetDoorAngle - this.currentDoorAngle) * Math.min(1, doorSpeed);
+      this.currentSpoutAngle += (this.targetSpoutAngle - this.currentSpoutAngle) * Math.min(1, partSpeed);
+      this.currentLeftCrank += (this.targetLeftCrank - this.currentLeftCrank) * Math.min(1, partSpeed);
+      this.currentRightCrank += (this.targetRightCrank - this.currentRightCrank) * Math.min(1, partSpeed);
+
+      this.applyRigidKinematics(
+        this.currentDoorAngle,
+        this.currentSpoutAngle,
+        this.currentLeftCrank,
+        this.currentRightCrank
+      );
+
+      // Cálculo físico del caudal de agua según apertura de Crank_Left y Crank_Right
+      const safetyOpen = this.currentDoorAngle > 55 && this.currentSpoutAngle > 15;
+      const leftNorm = safetyOpen ? Math.max(0, Math.min(1, this.currentLeftCrank / 90)) : 0;
+      const rightNorm = safetyOpen ? Math.max(0, Math.min(1, this.currentRightCrank / 90)) : 0;
+      const targetFlow = Math.min(1, Math.max(leftNorm, rightNorm) * 0.75 + (leftNorm + rightNorm) * 0.15);
+
+      this.currentWaterFlow += (targetFlow - this.currentWaterFlow) * Math.min(1, 12 * dt);
+
+      if (this.waterStreamMesh && this.waterRippleMesh && this.waterMaterial) {
+        const showWater = this.isShowingAfterICLOM && this.currentWaterFlow > 0.015;
+        this.waterStreamMesh.visible = showWater;
+        this.waterRippleMesh.visible = showWater;
+
+        if (showWater) {
+          const pulse = 1 + Math.sin(now * 0.028) * 0.06;
+          const radiusScale = (0.48 + this.currentWaterFlow * 0.56) * pulse;
+          this.waterStreamMesh.scale.set(radiusScale, 1, radiusScale);
+          this.waterMaterial.opacity = 0.35 + this.currentWaterFlow * 0.42;
+
+          const rippleScale = (0.6 + ((now * 0.003) % 0.65)) * (0.5 + this.currentWaterFlow * 0.6);
+          this.waterRippleMesh.scale.set(rippleScale, rippleScale, 1);
+        }
+      }
+
+      // Estimación ligera de luz real (ARCameraManager Light Estimation equivalente) cada 20 frames
+      if (this.frameCounter % 20 === 0) {
+        this.sampleLiveCameraLightEstimation();
+      }
+
+      this.renderer.render(this.scene, this.camera);
+    };
+
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private sampleLiveCameraLightEstimation(): void {
+    if (!this.videoElement || this.videoElement.readyState < 2 || !this.lightCtx) {
+      return;
+    }
+
+    try {
+      this.lightCtx.drawImage(this.videoElement, 0, 0, 16, 16);
+      const data = this.lightCtx.getImageData(0, 0, 16, 16).data;
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      const totalPixels = 256;
+
+      for (let i = 0; i < data.length; i += 4) {
+        rSum += data[i];
+        gSum += data[i + 1];
+        bSum += data[i + 2];
+      }
+
+      const rAvg = rSum / (totalPixels * 255);
+      const gAvg = gSum / (totalPixels * 255);
+      const bAvg = bSum / (totalPixels * 255);
+      const luma = Math.max(0.35, Math.min(1.65, (rAvg * 0.299 + gAvg * 0.587 + bAvg * 0.114) * 1.9));
+
+      this.tempColor.setRGB(
+        0.65 + rAvg * 0.45,
+        0.65 + gAvg * 0.45,
+        0.65 + bAvg * 0.45
+      );
+
+      this.dirLight.intensity = 1.2 + luma * 0.85;
+      this.dirLight.color.lerp(this.tempColor, 0.25);
+      this.inpaintMaterial.uniforms.uLightColor.value.copy(this.dirLight.color);
+      this.inpaintMaterial.uniforms.uLightIntensity.value = luma;
+
+      // Si el usuario eligió "Mimetizar Encimera Real" en Sheet V1 o V2, sincroniza el tono muestreado
+      if (this.sheetV1MimicLive || this.sheetV2MimicLive) {
+        this.tempColor.setRGB(rAvg, gAvg, bAvg);
+        if (this.sheetV1MimicLive) {
+          for (const m of this.sheetV1Materials) m.color.lerp(this.tempColor, 0.35);
+        }
+        if (this.sheetV2MimicLive) {
+          for (const m of this.sheetV2Materials) m.color.lerp(this.tempColor, 0.35);
+        }
+      }
+    } catch {
+      // Ignora si el frame de vídeo aún no está decodificado
+    }
+  }
+
+  // ===========================================================================
+  // CONTROLES PÚBLICOS PARA UIMANAGER (4 BOTONES FLOTANTES + SELECTORES PBR)
+  // ===========================================================================
+
+  public toggleOpenClose(): boolean {
+    this.setOpenState(!this.isOpenTarget);
+    return this.isOpenTarget;
+  }
+
+  public setOpenState(open: boolean): void {
+    this.isOpenTarget = open;
+    if (open) {
+      this.targetDoorAngle = 90;
+      if (this.targetSpoutAngle < 45) {
+        this.targetSpoutAngle = 90;
+      }
+    } else {
+      // Por seguridad física cerramos primero agua y plegamos el caño al cerrar iCLOM a ras
+      this.targetLeftCrank = 0;
+      this.targetRightCrank = 0;
+      this.targetSpoutAngle = 0;
+      this.targetDoorAngle = 0;
+    }
+    this.emitKinematics();
+  }
+
+  public setFocusMode(mode: FocusInteractionMode): void {
+    this.focusMode = mode;
+    if (mode === 'faucet' && !this.isOpenTarget) {
+      this.setOpenState(true);
+    }
+  }
+
+  public setSpoutAngle(deg: number): void {
+    this.targetSpoutAngle = Math.max(-45, Math.min(135, deg));
+    this.emitKinematics();
+  }
+
+  public setLeftCrankAngle(deg: number): void {
+    if (!this.isOpenTarget) this.setOpenState(true);
+    this.targetLeftCrank = Math.max(0, Math.min(90, deg));
+    this.emitKinematics();
+  }
+
+  public setRightCrankAngle(deg: number): void {
+    if (!this.isOpenTarget) this.setOpenState(true);
+    this.targetRightCrank = Math.max(0, Math.min(90, deg));
+    this.emitKinematics();
+  }
+
+  public applySheetV1Preset(preset: SheetPBRPreset): void {
+    this.sheetV1MimicLive = Boolean(preset.mimicLiveCountertop);
+    for (const mat of this.sheetV1Materials) {
+      mat.color.set(preset.color);
+      mat.metalness = preset.metalness;
+      mat.roughness = preset.roughness;
+      mat.needsUpdate = true;
+    }
+  }
+
+  public applySheetV2Preset(preset: SheetPBRPreset): void {
+    this.sheetV2MimicLive = Boolean(preset.mimicLiveCountertop);
+    for (const mat of this.sheetV2Materials) {
+      mat.color.set(preset.color);
+      mat.metalness = preset.metalness;
+      mat.roughness = preset.roughness;
+      mat.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Equivalente Web de ComparisonManager.cs:
+   * Conmuta en 0 ms en memoria entre Estado A (Con iCLOM + hueco 40 mm + encimera limpia)
+   * y Estado B (Cocina Original directa de cámara) sin detener vídeo ni perder posición AR.
+   */
+  public setComparisonAfterState(showWithICLOM: boolean): void {
+    this.isShowingAfterICLOM = showWithICLOM;
+    this.anchorGroup.visible = showWithICLOM;
+    this.inpaintMaterial.uniforms.uGlobalWeight.value = showWithICLOM ? 1.0 : 0.0;
+  }
+
+  private emitKinematics(): void {
+    this.callbacks.onKinematicsSync?.({
+      isOpen: this.isOpenTarget,
+      spoutAngle: Math.round(this.targetSpoutAngle),
+      leftCrankAngle: Math.round(this.targetLeftCrank),
+      rightCrankAngle: Math.round(this.targetRightCrank),
+      waterFlow: this.currentWaterFlow
+    });
+  }
+
+  // ===========================================================================
+  // INTERACCIÓN TÁCTIL (CAÑO, MANILLAS, ARRASTRE EN PLANO Y ROTACIÓN Y)
+  // ===========================================================================
+
+  private bindEvents(): void {
+    const dom = this.renderer.domElement;
+    dom.addEventListener('pointerdown', this.onPointerDown);
+    dom.addEventListener('pointermove', this.onPointerMove);
+    dom.addEventListener('pointerup', this.onPointerUp);
+    dom.addEventListener('pointercancel', this.onPointerUp);
+    window.addEventListener('resize', this.onResize);
+  }
+
+  private onResize = (): void => {
+    if (!this.container) return;
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.inpaintMaterial.uniforms.uViewportSize.value.set(w, h);
+  };
+
+  private onPointerDown = (ev: PointerEvent): void => {
+    this.activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+    if (this.activePointers.size === 2) {
+      const pts = Array.from(this.activePointers.values());
+      this.prevTwoFingerAngle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+      this.wasTwoFinger = true;
+      this.hit3DOnDown = true;
+      this.dragMode = 'none';
+      return;
+    }
+
+    this.prevPointerX = ev.clientX;
+    this.prevPointerY = ev.clientY;
+    this.downX = ev.clientX;
+    this.downY = ev.clientY;
+    this.downTimestamp = performance.now();
+    this.hit3DOnDown = false;
+    this.dragMode = 'none';
+
+    if (!this.isShowingAfterICLOM) {
+      return;
+    }
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerNDC.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNDC.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+
+    const hits = this.raycaster.intersectObject(this.anchorGroup, true);
+    if (hits.length > 0) {
+      this.hit3DOnDown = true;
+
+      for (const hit of hits) {
+        if (this.isDescendantOf(hit.object, this.leftLeverPivot)) {
+          this.dragMode = 'crankLeft';
+          return;
+        }
+        if (this.isDescendantOf(hit.object, this.rightLeverPivot)) {
+          this.dragMode = 'crankRight';
+          return;
+        }
+        if (this.isDescendantOf(hit.object, this.spoutPivot)) {
+          this.dragMode = 'spout';
+          return;
+        }
+      }
+
+      this.dragMode = this.focusMode === 'faucet' ? 'orbit' : 'placement';
+    }
+  };
+
+  private onPointerMove = (ev: PointerEvent): void => {
+    if (!this.activePointers.has(ev.pointerId)) return;
+    this.activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+    // Rotación a 2 dedos en eje Y sobre la encimera
+    if (this.activePointers.size >= 2) {
+      const pts = Array.from(this.activePointers.values());
+      const angle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+      if (this.wasTwoFinger) {
+        const delta = angle - this.prevTwoFingerAngle;
+        this.anchorGroup.rotation.y -= delta;
+      }
+      this.prevTwoFingerAngle = angle;
+      this.wasTwoFinger = true;
+      return;
+    }
+
+    const dx = ev.clientX - this.prevPointerX;
+    const dy = ev.clientY - this.prevPointerY;
+    this.prevPointerX = ev.clientX;
+    this.prevPointerY = ev.clientY;
+
+    if (this.dragMode === 'spout') {
+      this.setSpoutAngle(this.targetSpoutAngle + dx * 0.45);
+    } else if (this.dragMode === 'crankLeft') {
+      const delta = Math.abs(dy) > Math.abs(dx) ? -dy : dx;
+      this.setLeftCrankAngle(this.targetLeftCrank + delta * 0.55);
+    } else if (this.dragMode === 'crankRight') {
+      const delta = Math.abs(dy) > Math.abs(dx) ? -dy : -dx;
+      this.setRightCrankAngle(this.targetRightCrank + delta * 0.55);
+    } else if (this.dragMode === 'placement') {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.pointerNDC.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNDC.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+      if (this.raycaster.ray.intersectPlane(this.countertopMathPlane, this.planeHitPoint)) {
+        this.anchorGroup.position.x = THREE.MathUtils.clamp(this.planeHitPoint.x, -0.45, 0.45);
+        this.anchorGroup.position.z = THREE.MathUtils.clamp(this.planeHitPoint.z, -0.35, 0.35);
+      }
+    } else if (this.dragMode === 'orbit') {
+      this.camOrbitYaw -= dx * 0.006;
+      this.camOrbitPitch = THREE.MathUtils.clamp(this.camOrbitPitch + dy * 0.005, 0.2, 1.25);
+      this.updateCameraPose();
+    }
+  };
+
+  private onPointerUp = (ev: PointerEvent): void => {
+    this.activePointers.delete(ev.pointerId);
+    if (this.activePointers.size < 2) {
+      this.wasTwoFinger = false;
+    }
+
+    const elapsed = performance.now() - this.downTimestamp;
+    const moved = Math.hypot(ev.clientX - this.downX, ev.clientY - this.downY);
+
+    // Modo Vista Limpia: toque limpio en el fondo (fuera de UI y fuera del modelo 3D)
+    if (this.downTimestamp > 0 && !this.hit3DOnDown && elapsed < 290 && moved < 18) {
+      this.callbacks.onBackgroundCleanTap?.();
+    }
+
+    if (this.activePointers.size === 0) {
+      this.dragMode = 'none';
+      this.downTimestamp = 0;
+    }
+  };
+
+  private isDescendantOf(obj: THREE.Object3D | null, targetParent: THREE.Object3D | null): boolean {
+    if (!obj || !targetParent) return false;
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      if (cur === targetParent) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.rafId);
+    const dom = this.renderer.domElement;
+    dom.removeEventListener('pointerdown', this.onPointerDown);
+    dom.removeEventListener('pointermove', this.onPointerMove);
+    dom.removeEventListener('pointerup', this.onPointerUp);
+    dom.removeEventListener('pointercancel', this.onPointerUp);
+    window.removeEventListener('resize', this.onResize);
+
+    this.videoTexture?.dispose();
+    this.inpaintMaterial.dispose();
+    this.renderer.dispose();
+    if (dom.parentNode) {
+      dom.parentNode.removeChild(dom);
+    }
+  }
+}

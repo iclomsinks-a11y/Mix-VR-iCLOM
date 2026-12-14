@@ -1,0 +1,101 @@
+# ==============================================================================
+# SEGURIDAD DE CREDENCIALES Y ENTORNOS (ESTRICTO - NO SUBIR SECRETOS)
+# ==============================================================================
+.env
+.env.*
+*.env
+.env.local
+.env.development
+.env.production
+*service-account*.json
+*firebase-adminsdk*.json
+*credentials*.json
+*secret*.json
+*Secrets*.asset
+Assets/StreamingAssets/*.env
+Assets/StreamingAssets/*credentials*.json
+Assets/Resources/*Secrets*
+
+# Certificados y firmas móviles iOS / Android
+*.keystore
+*.jks
+*.p12
+*.cer
+*.mobileprovision
+google-services.json
+GoogleService-Info.plist
+
+# ==============================================================================
+# UNITY 6 - CARPETAS GENERADAS Y CACHÉ
+# ==============================================================================
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+/Assets/AssetStoreTools*
+/Assets/AddressableAssetsData/*/*.bin*
+/Assets/StreamingAssets/aa.meta
+/Assets/StreamingAssets/aa/*
+
+# Caché de Unity Plastic / Collaborate / Cloud
+/[Aa]ssets/Plugins/Editor/JetBrains*
+.collabignore
+
+# ==============================================================================
+# IDEs Y SISTEMA OPERATIVO
+# ==============================================================================
+.vs/
+.vscode/
+.idea/
+.gradle/
+ExportedObj/
+Consulo/
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+
+# Crashlytics / Reportes
+sysinfo.txt
+crashlytics-build.properties
+
+# Archivos comprimidos de build
+*.apk
+*.aab
+*.ipa
+*.unitypackage
+*.app
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# WebAR / Cloudflare Pages Build
+node_modules/
+dist/
+.wrangler/
+

@@ -1,0 +1,204 @@
+import * as THREE from 'three';
+
+export interface UndermountCutoutDimensions {
+  halfWidthX: number;
+  halfDepthZ: number;
+  centerX: number;
+  centerZ: number;
+  thicknessMeters: number; // 0.04 m = 40 mm exactos
+  cornerRadiusMeters: number;
+}
+
+/**
+ * Equivalente WebGL de CountertopCutoutGenerator.cs:
+ * 1) Genera la corona superior de encimera limpia (y = 0.000 m) dejando abierto el hueco exacto de 2020sink.
+ * 2) Extruye proceduralmente el micro-bisel superior de 2 mm + el canto vertical interior de 40 mm (0.04 m)
+ *    hasta y = -0.0406 m para sellar herméticamente con la pieza 2020sink encastrada a -40 mm.
+ * 3) Genera además el plano vertical trasero de salpicadero limpio para borrar el cuerpo vertical del grifo antiguo.
+ */
+export function build40mmUndermountCutoutGeometry(
+  dims: UndermountCutoutDimensions,
+  outerMarginX = 0.34,
+  outerMarginZ = 0.26,
+  cornerSubdivisions = 10
+): THREE.BufferGeometry {
+  const ptsPerCorner = Math.max(3, cornerSubdivisions + 1);
+  const ringCount = ptsPerCorner * 4 + 1;
+
+  const r = Math.min(dims.cornerRadiusMeters, Math.min(dims.halfWidthX, dims.halfDepthZ) * 0.85);
+  const boxX = dims.halfWidthX - r;
+  const boxZ = dims.halfDepthZ - r;
+
+  const perimPts: Array<[number, number]> = [];
+  const outNormals: Array<[number, number]> = [];
+  const arcLengths: number[] = [0];
+
+  for (let c = 0; c < 4; c++) {
+    const startAngle = c * (Math.PI * 0.5);
+    const cx = c === 0 || c === 3 ? boxX : -boxX;
+    const cz = c === 0 || c === 1 ? boxZ : -boxZ;
+
+    for (let s = 0; s < ptsPerCorner; s++) {
+      const t = s / (ptsPerCorner - 1);
+      const ang = startAngle + t * (Math.PI * 0.5);
+      const dx = Math.cos(ang);
+      const dz = Math.sin(ang);
+      perimPts.push([dims.centerX + cx + dx * r, dims.centerZ + cz + dz * r]);
+      outNormals.push([dx, dz]);
+    }
+  }
+
+  perimPts.push([perimPts[0][0], perimPts[0][1]]);
+  outNormals.push([outNormals[0][0], outNormals[0][1]]);
+
+  for (let i = 1; i < ringCount; i++) {
+    const dx = perimPts[i][0] - perimPts[i - 1][0];
+    const dz = perimPts[i][1] - perimPts[i - 1][1];
+    arcLengths.push(arcLengths[i - 1] + Math.hypot(dx, dz));
+  }
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const rimAnchors: number[] = [];
+  const vFlags: number[] = [];
+  const indices: number[] = [];
+
+  const topBevel = 0.002; // 2 mm bisel pulido
+  const thickness = dims.thicknessMeters; // 0.04 m = 40 mm
+
+  // 1. Corona horizontal superior de encimera limpia (y = 0.000 m)
+  const deckBase = 0;
+  for (let i = 0; i < ringCount; i++) {
+    const [px, pz] = perimPts[i];
+    const [nx, nz] = outNormals[i];
+
+    const ix = px + nx * topBevel;
+    const iz = pz + nz * topBevel;
+    const ox = px + nx * outerMarginX;
+    const oz = pz + nz * outerMarginZ;
+
+    // Borde interior opaco (alpha = 1)
+    positions.push(ix, 0, iz);
+    normals.push(0, 1, 0);
+    uvs.push(ix, iz);
+    rimAnchors.push(ix, 0, iz);
+    vFlags.push(1.0, 0.0, 0.0, 0.0);
+
+    // Borde exterior con fundido suave hacia la encimera real (alpha = 0)
+    positions.push(ox, 0, oz);
+    normals.push(0, 1, 0);
+    uvs.push(ox, oz);
+    rimAnchors.push(ox, 0, oz);
+    vFlags.push(0.0, 0.0, 0.0, 0.0);
+  }
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    const i0 = deckBase + i * 2;
+    const i1 = i0 + 1;
+    const i2 = i0 + 2;
+    const i3 = i0 + 3;
+    indices.push(i0, i2, i1, i2, i3, i1);
+  }
+
+  // 2. Micro-bisel + Canto vertical interior de 40 mm (0.04 m) con proyección UV plegada
+  const rimBase = positions.length / 3;
+  const bevelY = -topBevel;
+  const bottomY = -(thickness + 0.0008); // Sella sobre el ala superior de 2020sink (-40mm)
+
+  for (let i = 0; i < ringCount; i++) {
+    const [px, pz] = perimPts[i];
+    const [nx, nz] = outNormals[i];
+    const arcU = arcLengths[i];
+
+    const inX = -nx;
+    const inZ = -nz;
+    const bLen = Math.hypot(inX, 1, inZ);
+
+    const lipX = px + nx * topBevel;
+    const lipZ = pz + nz * topBevel;
+
+    // Anclajes en el plano superior limpio para doblar la textura real de la encimera por los 40 mm
+    const a0x = px + nx * 0.02;
+    const a0z = pz + nz * 0.02;
+    const a1x = px + nx * (0.02 + topBevel);
+    const a1z = pz + nz * (0.02 + topBevel);
+    const a2x = px + nx * (0.02 + thickness);
+    const a2z = pz + nz * (0.02 + thickness);
+
+    // Fila 0: Labio superior
+    positions.push(lipX, 0, lipZ);
+    normals.push(inX / bLen, 1 / bLen, inZ / bLen);
+    uvs.push(arcU, 0);
+    rimAnchors.push(a0x, 0, a0z);
+    vFlags.push(1.0, 1.0, 0.0, 0.0);
+
+    // Fila 1: Arista interior tras bisel
+    positions.push(px, bevelY, pz);
+    normals.push(inX, 0, inZ);
+    uvs.push(arcU, topBevel / thickness);
+    rimAnchors.push(a1x, 0, a1z);
+    vFlags.push(1.0, 1.0, topBevel / thickness, 0.0);
+
+    // Fila 2: Base a -40 mm sellada con 2020sink
+    positions.push(px, bottomY, pz);
+    normals.push(inX, 0, inZ);
+    uvs.push(arcU, 1.0);
+    rimAnchors.push(a2x, 0, a2z);
+    vFlags.push(1.0, 1.0, 1.0, 0.0);
+  }
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    const c0 = rimBase + i * 3;
+    const n0 = c0 + 3;
+
+    indices.push(c0, c0 + 1, n0);
+    indices.push(c0 + 1, n0 + 1, n0);
+
+    indices.push(c0 + 1, c0 + 2, n0 + 1);
+    indices.push(c0 + 2, n0 + 2, n0 + 1);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('rimAnchor', new THREE.Float32BufferAttribute(rimAnchors, 3));
+  geo.setAttribute('vFlags', new THREE.Float32BufferAttribute(vFlags, 4));
+  geo.setIndex(indices);
+  geo.computeBoundingSphere();
+
+  return geo;
+}
+
+/**
+ * Construye el parche vertical trasero de salpicadero limpio (Diminished Reality sobre la pared)
+ * para cubrir el hueco vertical donde estaba el cuerpo alto del grifo convencional.
+ */
+export function buildVerticalBacksplashInpaintGeometry(width = 0.72, height = 0.44): THREE.BufferGeometry {
+  const hw = width * 0.5;
+  const positions = [
+    -hw, 0, 0,
+     hw, 0, 0,
+    -hw, height, 0,
+     hw, height, 0
+  ];
+  const normals = [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
+  const uvs = [0, 0, 1, 0, 0, 1, 1, 1];
+  const rimAnchors = [...positions];
+  const vFlags = [
+    0.92, 0.0, 0.0, 1.0,
+    0.92, 0.0, 0.0, 1.0,
+    0.0,  0.0, 0.0, 1.0,
+    0.0,  0.0, 0.0, 1.0
+  ];
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('rimAnchor', new THREE.Float32BufferAttribute(rimAnchors, 3));
+  geo.setAttribute('vFlags', new THREE.Float32BufferAttribute(vFlags, 4));
+  geo.setIndex([0, 1, 2, 2, 1, 3]);
+  return geo;
+}

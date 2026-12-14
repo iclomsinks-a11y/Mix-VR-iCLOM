@@ -1,0 +1,272 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #060709;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif;
+  color: #f4f6fa;
+  touch-action: none;
+}
+
+.edge-viewport {
+  position: fixed;
+  inset: 0;
+  width: 100dvw;
+  height: 100dvh;
+  overflow: hidden;
+  background: #07080b;
+}
+
+.camera-video-feed {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.demo-kitchen-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 50% 24%, rgba(255, 246, 232, 0.16), transparent 56%),
+    linear-gradient(180deg, #1b1e24 0%, #272b33 43%, #191b20 43.4%, #2d3037 52%, #15171c 100%);
+}
+
+.webgl-stage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
+}
+
+/* SafeAreaFitter Web equivalente (Edge-to-Edge arriba, safe-area abajo) */
+.safe-dock-wrapper {
+  position: fixed;
+  left: env(safe-area-inset-left, 0px);
+  right: env(safe-area-inset-right, 0px);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  pointer-events: none;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.safe-dock-wrapper.clean-hidden {
+  opacity: 0;
+  transform: translateY(38px);
+}
+
+/* Glassmorphism translúcido equivalente a UIBlurGlass.shader */
+.glass-pill {
+  pointer-events: auto;
+  background: rgba(14, 16, 22, 0.72);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    0 14px 38px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.bottom-dock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  max-width: calc(100vw - 20px);
+}
+
+.dock-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(242, 245, 250, 0.88);
+  border-radius: 999px;
+  padding: 10px 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: all 0.18s ease;
+  white-space: nowrap;
+}
+
+.dock-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.dock-btn:active {
+  transform: scale(0.96);
+}
+
+.dock-btn.active {
+  background: rgba(74, 206, 255, 0.18);
+  border-color: rgba(98, 216, 255, 0.48);
+  color: #7ee0ff;
+}
+
+.dock-btn.compare-btn {
+  background: rgba(200, 168, 112, 0.2);
+  border-color: rgba(200, 168, 112, 0.45);
+  color: #f3d7a2;
+}
+
+.dock-btn.compare-btn.before-active {
+  background: rgba(235, 178, 73, 0.92);
+  border-color: #ffe2a8;
+  color: #090a0d;
+  font-weight: 600;
+}
+
+/* Dos selectores circulares de color/material justo encima de la barra flotante */
+.finishes-tray {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  padding: 14px 22px;
+  border-radius: 30px;
+  animation: popUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.circular-ring {
+  position: relative;
+  width: 126px;
+  height: 126px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ring-center-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(235, 240, 248, 0.78);
+  text-align: center;
+  line-height: 1.15;
+  pointer-events: none;
+}
+
+.swatch-dot {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.38);
+}
+
+.swatch-dot.selected {
+  transform: scale(1.24);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(102, 217, 255, 0.75), 0 6px 14px rgba(0, 0, 0, 0.5);
+}
+
+/* Panel compacto de precisión para Grifería / Agua */
+.faucet-controls-pill {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  animation: popUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.faucet-slider-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.faucet-slider-group input[type='range'] {
+  width: 68px;
+  accent-color: #67d6ff;
+  cursor: pointer;
+}
+
+/* Pill discreto de activación de cámara AR (sin barras superiores) */
+.floating-cam-badge {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  right: calc(env(safe-area-inset-right, 0px) + 14px);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #eef2f8;
+  cursor: pointer;
+  transition: opacity 0.24s ease, transform 0.24s ease;
+}
+
+.floating-cam-badge.clean-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-20px);
+}
+
+@keyframes popUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (max-width: 560px) {
+  .dock-btn span.btn-label {
+    display: none;
+  }
+  .dock-btn {
+    padding: 12px 15px;
+  }
+  .dock-btn.compare-btn span.btn-label {
+    display: inline;
+  }
+  .faucet-controls-pill {
+    flex-wrap: wrap;
+    justify-content: center;
+    border-radius: 22px;
+    max-width: calc(100vw - 24px);
+  }
+}
