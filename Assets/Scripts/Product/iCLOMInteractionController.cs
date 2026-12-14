@@ -89,6 +89,10 @@ namespace iCLOM.MixVR
         [Tooltip("Duración suave de transición entre modo uso abierto y modo superficie continua enrasada.")]
         [SerializeField] private float openCloseSmoothTime = 0.32f;
 
+        [Tooltip("Umbral en grados por debajo del cual (<= 1°) se ocultan por completo 2020sink, grifo, mecanismos y hueco de 40 mm.")]
+        [Range(0.2f, 5.0f)]
+        [SerializeField] private float closedHideThresholdDegrees = 1.0f;
+
         [Tooltip("Ángulo local de apertura para Sheet V 1.0 en modo uso (grados).")]
         [SerializeField] private Vector3 sheetV1OpenEulerOffset = new Vector3(-86f, 0f, 0f);
         [SerializeField] private Vector3 sheetV1OpenPositionOffset = Vector3.zero;
@@ -160,6 +164,9 @@ namespace iCLOM.MixVR
 
         // Listas cacheadas para cero alocaciones en tiempo real
         private readonly List<Renderer> _allModelRenderers = new List<Renderer>(128);
+        private readonly List<Renderer> _topFlushSheetRenderers = new List<Renderer>(16);
+        private readonly List<Renderer> _interiorSubsurfaceRenderers = new List<Renderer>(112);
+        private readonly List<Collider> _interiorInteractiveColliders = new List<Collider>(8);
         private readonly List<Renderer> _sheetV1Renderers = new List<Renderer>(16);
         private readonly List<Renderer> _sheetV2Renderers = new List<Renderer>(16);
         private readonly RaycastHit[] _physicsHitsBuffer = new RaycastHit[12];
@@ -170,6 +177,8 @@ namespace iCLOM.MixVR
         private bool _isModelLoaded;
         private bool _isPlacedOnCountertop;
         private bool _isOpenState;
+        private bool _isProductVisibleInComparison = true;
+        private bool _isInteriorCurrentlyRevealed = true;
         private float _currentOpenFactor;
         private float _openVelocity;
 
@@ -299,6 +308,10 @@ namespace iCLOM.MixVR
                 waterFlowController.BindSpoutOutlet(_spoutOutletTransform, iclomProductLayer, _sink2020Transform);
             }
 
+            // Estado inicial cerrado (0° <= 1°): ocultamos 2020sink, grifo, mecanismos y hueco dejando solo las láminas enrasadas
+            _isInteriorCurrentlyRevealed = true;
+            SyncClosedVsOpenInteriorVisibilityZeroAlloc(false);
+
             _isModelLoaded = true;
 
             if (!_isPlacedOnCountertop && countertopCleaner != null && countertopCleaner.HasValidCountertop)
@@ -318,6 +331,9 @@ namespace iCLOM.MixVR
         private void LocateAssemblyPartsAndSetupColliders()
         {
             _allModelRenderers.Clear();
+            _topFlushSheetRenderers.Clear();
+            _interiorSubsurfaceRenderers.Clear();
+            _interiorInteractiveColliders.Clear();
             _sheetV1Renderers.Clear();
             _sheetV2Renderers.Clear();
 
@@ -393,6 +409,91 @@ namespace iCLOM.MixVR
             {
                 _crankRightInitialRot = _crankRightTransform.localRotation;
                 EnsurePartCollider(_crankRightTransform, 1.8f);
+            }
+
+            // Clasificamos cada Renderer una sola vez: láminas superiores enrasadas vs interior (2020sink, grifo y mecanismos)
+            for (int i = 0; i < _allModelRenderers.Count; i++)
+            {
+                Renderer r = _allModelRenderers[i];
+                if (r == null)
+                {
+                    continue;
+                }
+
+                if (IsTopFlushSheetRenderer(r))
+                {
+                    _topFlushSheetRenderers.Add(r);
+
+                    // Si DOOR_PIVOT agrupa todo, filtramos _sheetV1Renderers solo a la lámina de cubierta Sheet V 1.0
+                    string lowerName = r.name.ToLowerInvariant();
+                    if (lowerName.Contains("stonechassis") ||
+                        lowerName.Contains("4+3 iclom stone chassis") ||
+                        lowerName.Contains("sheet_v1") ||
+                        lowerName.Contains("sheet v1"))
+                    {
+                        if (!_sheetV1Renderers.Contains(r))
+                        {
+                            _sheetV1Renderers.Add(r);
+                        }
+                    }
+                }
+                else
+                {
+                    _interiorSubsurfaceRenderers.Add(r);
+                    // Evitamos que mecanismos metálicos hijos de DOOR_PIVOT reciban por error el material PBR de Sheet V 1.0
+                    _sheetV1Renderers.Remove(r);
+                }
+            }
+
+            CacheInteractiveCollider(_faucetTransform);
+            CacheInteractiveCollider(_crankLeftTransform);
+            CacheInteractiveCollider(_crankRightTransform);
+        }
+
+        private bool IsTopFlushSheetRenderer(Renderer r)
+        {
+            string n = r.name;
+            if (n.IndexOf("StoneChassis", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("4+3 iCLOM stone chassis", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Sheet_V1", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Sheet V1", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Sheet_V2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("SheetV2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Sheet for 5mm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("v2.0sheet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("17x25 power button", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("3mm aluminum board for 5mm frame", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            if (_sheetV2Transform != null && (r.transform == _sheetV2Transform || r.transform.IsChildOf(_sheetV2Transform)))
+            {
+                return true;
+            }
+
+            // Si Sheet_V1 es una malla aislada (y no el nodo padre DOOR_PIVOT que contiene el grifo)
+            if (_sheetV1Transform != null &&
+                _sheetV1Transform.name.IndexOf("DOOR_PIVOT", StringComparison.OrdinalIgnoreCase) < 0 &&
+                (r.transform == _sheetV1Transform || r.transform.IsChildOf(_sheetV1Transform)))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private void CacheInteractiveCollider(Transform partTransform)
+        {
+            if (partTransform == null)
+            {
+                return;
+            }
+
+            Collider col = partTransform.GetComponent<Collider>();
+            if (col != null && !_interiorInteractiveColliders.Contains(col))
+            {
+                _interiorInteractiveColliders.Add(col);
             }
         }
 
@@ -811,6 +912,14 @@ namespace iCLOM.MixVR
             float targetOpen = _isOpenState ? 1.0f : 0.0f;
             _currentOpenFactor = Mathf.SmoothDamp(_currentOpenFactor, targetOpen, ref _openVelocity, openCloseSmoothTime);
 
+            float maxReferenceDegrees = Mathf.Max(Mathf.Abs(sheetV1OpenEulerOffset.x), 86f);
+            float currentDoorDegrees = _currentOpenFactor * maxReferenceDegrees;
+
+            // Conmutación automática en el umbral exacto de 1° (cero alocaciones):
+            // <= 1° => Oculta 2020sink, grifo, mecanismos y hueco de 40 mm (tapa continua + láminas enrasadas)
+            //  > 1° => Activa inmediatamente 2020sink a -40 mm, grifo, mecanismos y hueco con canto de 40 mm
+            SyncClosedVsOpenInteriorVisibilityZeroAlloc(currentDoorDegrees > closedHideThresholdDegrees);
+
             if (_sheetV1Transform != null)
             {
                 Quaternion openRotV1 = _sheetV1ClosedRot * Quaternion.Euler(sheetV1OpenEulerOffset);
@@ -959,22 +1068,82 @@ namespace iCLOM.MixVR
         }
 
         /// <summary>
-        /// Muestra u oculta instantáneamente en memoria todas las piezas del ensamblaje iCLOM y el agua.
+        /// Activa o desactiva en memoria las mallas internas (2020sink, grifo, manillas, chasis inferior)
+        /// y el hueco recortado de 40 mm según el umbral de apertura de 1°. Cero alocaciones de memoria.
+        /// </summary>
+        private void SyncClosedVsOpenInteriorVisibilityZeroAlloc(bool revealInteriorAndCutout)
+        {
+            if (_isInteriorCurrentlyRevealed == revealInteriorAndCutout)
+            {
+                return;
+            }
+
+            _isInteriorCurrentlyRevealed = revealInteriorAndCutout;
+            bool renderInteriorNow = _isProductVisibleInComparison && _isInteriorCurrentlyRevealed;
+
+            for (int i = 0; i < _interiorSubsurfaceRenderers.Count; i++)
+            {
+                Renderer r = _interiorSubsurfaceRenderers[i];
+                if (r != null)
+                {
+                    r.enabled = renderInteriorNow;
+                }
+            }
+
+            for (int i = 0; i < _interiorInteractiveColliders.Count; i++)
+            {
+                Collider c = _interiorInteractiveColliders[i];
+                if (c != null)
+                {
+                    c.enabled = renderInteriorNow;
+                }
+            }
+
+            if (cutoutGenerator != null)
+            {
+                cutoutGenerator.SetCutoutOpenState(revealInteriorAndCutout);
+            }
+        }
+
+        /// <summary>
+        /// Muestra u oculta instantáneamente en memoria todas las piezas del ensamblaje iCLOM y el agua
+        /// respetando si las piezas internas deben permanecer ocultas en estado cerrado (<= 1°).
         /// </summary>
         public void SetProductVisibleInMemory(bool visible)
         {
-            for (int i = 0; i < _allModelRenderers.Count; i++)
+            _isProductVisibleInComparison = visible;
+
+            for (int i = 0; i < _topFlushSheetRenderers.Count; i++)
             {
-                Renderer r = _allModelRenderers[i];
+                Renderer r = _topFlushSheetRenderers[i];
                 if (r != null)
                 {
                     r.enabled = visible;
                 }
             }
 
+            bool showInterior = visible && _isInteriorCurrentlyRevealed;
+            for (int i = 0; i < _interiorSubsurfaceRenderers.Count; i++)
+            {
+                Renderer r = _interiorSubsurfaceRenderers[i];
+                if (r != null)
+                {
+                    r.enabled = showInterior;
+                }
+            }
+
+            for (int i = 0; i < _interiorInteractiveColliders.Count; i++)
+            {
+                Collider c = _interiorInteractiveColliders[i];
+                if (c != null)
+                {
+                    c.enabled = showInterior;
+                }
+            }
+
             if (waterFlowController != null)
             {
-                waterFlowController.SetComparisonVisibility(visible);
+                waterFlowController.SetComparisonVisibility(showInterior);
             }
         }
     }

@@ -4,6 +4,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { createDiminishedCountertopMaterial } from '../shaders/diminishedInpaintShader';
 import {
   build40mmUndermountCutoutGeometry,
+  buildClosedContinuousCountertopCapGeometry,
   buildVerticalBacksplashInpaintGeometry
 } from './CountertopCutoutMesh';
 
@@ -91,6 +92,12 @@ export class iCLOMWebAREngine {
   private sheetV2Materials: THREE.MeshStandardMaterial[] = [];
   private sheetV1MimicLive = false;
   private sheetV2MimicLive = false;
+
+  // Mallas internas ocultables en estado cerrado (<= 1°): 2020sink, grifo, manillas y mecanismos bajo encimera
+  private interiorSubsurfaceMeshes: THREE.Mesh[] = [];
+  private open40mmCutoutMesh: THREE.Mesh | null = null;
+  private closedContinuousCapMesh: THREE.Mesh | null = null;
+  private isInteriorCurrentlyRevealed: boolean | null = null;
 
   // Simulación de agua realista hacia el interior de 2020sink (-40 mm)
   private waterStreamMesh: THREE.Mesh | null = null;
@@ -350,22 +357,38 @@ export class iCLOMWebAREngine {
           obj.castShadow = true;
           obj.receiveShadow = true;
 
-          if (
+          const isSheetV1Mesh =
             srcMatName.includes('stone_cover') ||
             srcMatName.includes('door_panel') ||
             lower.includes('stonechassis') ||
-            lower.includes('sheet v1')
-          ) {
-            obj.material = matStoneV1;
-          } else if (
+            lower.includes('4+3 iclom stone chassis') ||
+            lower.includes('sheet v1') ||
+            lower === 'sheet_v1';
+
+          const isSheetV2Mesh =
             srcMatName.includes('sheet_glass') ||
             srcMatName.includes('sheet_graphics') ||
             lower.includes('sheetv2') ||
-            lower.includes('sheet for 5mm')
-          ) {
+            lower.includes('sheet for 5mm') ||
+            lower.includes('v2.0sheet') ||
+            lower === 'sheet_v2';
+
+          const isFlushTopAccessory =
+            lower.includes('17x25 power button') ||
+            lower.includes('3mm aluminum board for 5mm frame');
+
+          if (isSheetV1Mesh) {
+            obj.material = matStoneV1;
+          } else if (isSheetV2Mesh) {
             obj.material = matSheetV2;
           } else {
             obj.material = matCncInox;
+          }
+
+          // Cualquier pieza que NO sea Sheet V 1.0, Sheet V 2.0 o su botón enrasado superior
+          // (es decir: 2020sink, grifo, manillas y mecanismos internos) se oculta cuando doorAngle <= 1°
+          if (!isSheetV1Mesh && !isSheetV2Mesh && !isFlushTopAccessory) {
+            this.interiorSubsurfaceMeshes.push(obj);
           }
         }
       });
@@ -411,20 +434,28 @@ export class iCLOMWebAREngine {
       cutoutHalfZ = Math.max(0.14, sinkSize.z * 0.5 - 0.021);
     }
 
-    // Generamos la malla procedural de encimera limpia + canto vertical interior de 40 mm (0.04 m) con R32 mm
-    const cutoutGeo = build40mmUndermountCutoutGeometry({
+    const cutoutDims = {
       halfWidthX: cutoutHalfX,
       halfDepthZ: cutoutHalfZ,
       centerX: 0,
       centerZ: 0,
       thicknessMeters: 0.04,
       cornerRadiusMeters: 0.032
-    });
+    };
 
-    const cutoutMesh = new THREE.Mesh(cutoutGeo, this.inpaintMaterial);
-    cutoutMesh.receiveShadow = true;
-    cutoutMesh.renderOrder = 1;
-    this.diminishedGroup.add(cutoutMesh);
+    // 1) Malla con hueco abierto y canto vertical interior de 40 mm (visible cuando doorAngle > 1°)
+    const cutoutGeo = build40mmUndermountCutoutGeometry(cutoutDims);
+    this.open40mmCutoutMesh = new THREE.Mesh(cutoutGeo, this.inpaintMaterial);
+    this.open40mmCutoutMesh.receiveShadow = true;
+    this.open40mmCutoutMesh.renderOrder = 1;
+    this.diminishedGroup.add(this.open40mmCutoutMesh);
+
+    // 2) Malla de tapa continua cerrada sin hueco abierto (visible cuando doorAngle <= 1°)
+    const closedCapGeo = buildClosedContinuousCountertopCapGeometry(cutoutDims);
+    this.closedContinuousCapMesh = new THREE.Mesh(closedCapGeo, this.inpaintMaterial);
+    this.closedContinuousCapMesh.receiveShadow = true;
+    this.closedContinuousCapMesh.renderOrder = 1;
+    this.diminishedGroup.add(this.closedContinuousCapMesh);
 
     // Parche vertical trasero de salpicadero limpio para borrar el cuerpo vertical del grifo viejo frente a la pared
     const wallGeo = buildVerticalBacksplashInpaintGeometry(0.84, 0.46);
@@ -435,6 +466,9 @@ export class iCLOMWebAREngine {
 
     // Configuramos chorro laminar realista saliendo del aireador M24x1 del caño hacia el fondo de 2020sink (-40mm)
     this.setupWaterSimulation();
+
+    // Aplicamos visibilidad inicial cerrada (0° <= 1°: oculta 2020sink, grifo, mecanismos y hueco; muestra tapa continua + láminas)
+    this.syncClosedVsOpenVisibility(false);
 
     this.callbacks.onLoaded?.();
   }
@@ -523,6 +557,11 @@ export class iCLOMWebAREngine {
         this.currentRightCrank
       );
 
+      // Conmutación automática en el umbral exacto de 1°:
+      // <= 1° => Oculta 2020sink, grifo, manillas, mecanismos y hueco de 40 mm (tapa continua + láminas enrasadas)
+      //  > 1° => Revela inmediatamente 2020sink a -40 mm, grifo, mecanismos y el hueco con canto vertical de 40 mm
+      this.syncClosedVsOpenVisibility(this.currentDoorAngle > 1.0);
+
       // Cálculo físico del caudal de agua según apertura de Crank_Left y Crank_Right
       const safetyOpen = this.currentDoorAngle > 55 && this.currentSpoutAngle > 15;
       const leftNorm = safetyOpen ? Math.max(0, Math.min(1, this.currentLeftCrank / 90)) : 0;
@@ -556,6 +595,24 @@ export class iCLOMWebAREngine {
     };
 
     this.rafId = requestAnimationFrame(tick);
+  }
+
+  private syncClosedVsOpenVisibility(revealInteriorAndCutout: boolean): void {
+    if (this.isInteriorCurrentlyRevealed === revealInteriorAndCutout) {
+      return;
+    }
+    this.isInteriorCurrentlyRevealed = revealInteriorAndCutout;
+
+    for (let i = 0; i < this.interiorSubsurfaceMeshes.length; i++) {
+      this.interiorSubsurfaceMeshes[i].visible = revealInteriorAndCutout;
+    }
+
+    if (this.open40mmCutoutMesh) {
+      this.open40mmCutoutMesh.visible = revealInteriorAndCutout;
+    }
+    if (this.closedContinuousCapMesh) {
+      this.closedContinuousCapMesh.visible = !revealInteriorAndCutout;
+    }
   }
 
   private sampleLiveCameraLightEstimation(): void {
@@ -756,6 +813,9 @@ export class iCLOMWebAREngine {
       this.hit3DOnDown = true;
 
       for (const hit of hits) {
+        if (!hit.object.visible) {
+          continue;
+        }
         if (this.isDescendantOf(hit.object, this.leftLeverPivot)) {
           this.dragMode = 'crankLeft';
           return;

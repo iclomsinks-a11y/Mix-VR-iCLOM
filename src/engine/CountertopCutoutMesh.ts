@@ -10,11 +10,113 @@ export interface UndermountCutoutDimensions {
 }
 
 /**
- * Equivalente WebGL de CountertopCutoutGenerator.cs:
+ * Construye la tapa continua de encimera limpia (sin hueco abierto) utilizada cuando iCLOM está
+ * completamente cerrado (doorAngle <= 1°). Se sitúa a y = -0.001 m (-1 mm) para eliminar cualquier
+ * parpadeo (Z-fighting) con Sheet V 1.0 y Sheet V 2.0 enrasadas a 0.00 mm, cubriendo al 100 % el
+ * fregadero antiguo del usuario con transición perimetral suave hacia la encimera real.
+ */
+export function buildClosedContinuousCountertopCapGeometry(
+  dims: UndermountCutoutDimensions,
+  outerMarginX = 0.34,
+  outerMarginZ = 0.26,
+  cornerSubdivisions = 10
+): THREE.BufferGeometry {
+  const ptsPerCorner = Math.max(3, cornerSubdivisions + 1);
+  const ringCount = ptsPerCorner * 4 + 1;
+
+  const r = Math.min(dims.cornerRadiusMeters, Math.min(dims.halfWidthX, dims.halfDepthZ) * 0.85);
+  const boxX = dims.halfWidthX - r;
+  const boxZ = dims.halfDepthZ - r;
+
+  const perimPts: Array<[number, number]> = [];
+  const outNormals: Array<[number, number]> = [];
+
+  for (let c = 0; c < 4; c++) {
+    const startAngle = c * (Math.PI * 0.5);
+    const cx = c === 0 || c === 3 ? boxX : -boxX;
+    const cz = c === 0 || c === 1 ? boxZ : -boxZ;
+
+    for (let s = 0; s < ptsPerCorner; s++) {
+      const t = s / (ptsPerCorner - 1);
+      const ang = startAngle + t * (Math.PI * 0.5);
+      const dx = Math.cos(ang);
+      const dz = Math.sin(ang);
+      perimPts.push([dims.centerX + cx + dx * r, dims.centerZ + cz + dz * r]);
+      outNormals.push([dx, dz]);
+    }
+  }
+
+  perimPts.push([perimPts[0][0], perimPts[0][1]]);
+  outNormals.push([outNormals[0][0], outNormals[0][1]]);
+
+  const capY = -0.001; // -1 mm evita Z-fighting bajo Sheet V 1.0 / V 2.0 cerradas a 0.00 mm
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const rimAnchors: number[] = [];
+  const vFlags: number[] = [];
+  const indices: number[] = [];
+
+  // Vértice central (índice 0) para abanico sólido continuo sin hueco
+  positions.push(dims.centerX, capY, dims.centerZ);
+  normals.push(0, 1, 0);
+  uvs.push(dims.centerX, dims.centerZ);
+  rimAnchors.push(dims.centerX, capY, dims.centerZ);
+  vFlags.push(1.0, 0.0, 0.0, 0.0);
+
+  // Anillo interior opaco (alpha = 1) y anillo exterior con fundido invisible (alpha = 0)
+  const ringBase = 1;
+  for (let i = 0; i < ringCount; i++) {
+    const [px, pz] = perimPts[i];
+    const [nx, nz] = outNormals[i];
+
+    const ox = px + nx * outerMarginX;
+    const oz = pz + nz * outerMarginZ;
+
+    positions.push(px, capY, pz);
+    normals.push(0, 1, 0);
+    uvs.push(px, pz);
+    rimAnchors.push(px, capY, pz);
+    vFlags.push(1.0, 0.0, 0.0, 0.0);
+
+    positions.push(ox, capY, oz);
+    normals.push(0, 1, 0);
+    uvs.push(ox, oz);
+    rimAnchors.push(ox, capY, oz);
+    vFlags.push(0.0, 0.0, 0.0, 0.0);
+  }
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    const innerCurr = ringBase + i * 2;
+    const outerCurr = innerCurr + 1;
+    const innerNext = innerCurr + 2;
+    const outerNext = innerCurr + 3;
+
+    // Disco central continuo (cierra por completo el hueco cuando iCLOM está a <= 1°)
+    indices.push(0, innerNext, innerCurr);
+
+    // Faldón perimetral de fusión limpia hacia la encimera del usuario
+    indices.push(innerCurr, innerNext, outerCurr);
+    indices.push(innerNext, outerNext, outerCurr);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('rimAnchor', new THREE.Float32BufferAttribute(rimAnchors, 3));
+  geo.setAttribute('vFlags', new THREE.Float32BufferAttribute(vFlags, 4));
+  geo.setIndex(indices);
+  geo.computeBoundingSphere();
+
+  return geo;
+}
+
+/**
+ * Equivalente WebGL de CountertopCutoutGenerator.cs (activo cuando doorAngle > 1°):
  * 1) Genera la corona superior de encimera limpia (y = 0.000 m) dejando abierto el hueco exacto de 2020sink.
  * 2) Extruye proceduralmente el micro-bisel superior de 2 mm + el canto vertical interior de 40 mm (0.04 m)
- *    hasta y = -0.0406 m para sellar herméticamente con la pieza 2020sink encastrada a -40 mm.
- * 3) Genera además el plano vertical trasero de salpicadero limpio para borrar el cuerpo vertical del grifo antiguo.
+ *    hasta y = -0.0408 m para sellar herméticamente con la pieza 2020sink encastrada a -40 mm.
  */
 export function build40mmUndermountCutoutGeometry(
   dims: UndermountCutoutDimensions,
@@ -78,14 +180,12 @@ export function build40mmUndermountCutoutGeometry(
     const ox = px + nx * outerMarginX;
     const oz = pz + nz * outerMarginZ;
 
-    // Borde interior opaco (alpha = 1)
     positions.push(ix, 0, iz);
     normals.push(0, 1, 0);
     uvs.push(ix, iz);
     rimAnchors.push(ix, 0, iz);
     vFlags.push(1.0, 0.0, 0.0, 0.0);
 
-    // Borde exterior con fundido suave hacia la encimera real (alpha = 0)
     positions.push(ox, 0, oz);
     normals.push(0, 1, 0);
     uvs.push(ox, oz);
@@ -104,7 +204,7 @@ export function build40mmUndermountCutoutGeometry(
   // 2. Micro-bisel + Canto vertical interior de 40 mm (0.04 m) con proyección UV plegada
   const rimBase = positions.length / 3;
   const bevelY = -topBevel;
-  const bottomY = -(thickness + 0.0008); // Sella sobre el ala superior de 2020sink (-40mm)
+  const bottomY = -(thickness + 0.0008);
 
   for (let i = 0; i < ringCount; i++) {
     const [px, pz] = perimPts[i];
@@ -118,7 +218,6 @@ export function build40mmUndermountCutoutGeometry(
     const lipX = px + nx * topBevel;
     const lipZ = pz + nz * topBevel;
 
-    // Anclajes en el plano superior limpio para doblar la textura real de la encimera por los 40 mm
     const a0x = px + nx * 0.02;
     const a0z = pz + nz * 0.02;
     const a1x = px + nx * (0.02 + topBevel);
@@ -126,21 +225,18 @@ export function build40mmUndermountCutoutGeometry(
     const a2x = px + nx * (0.02 + thickness);
     const a2z = pz + nz * (0.02 + thickness);
 
-    // Fila 0: Labio superior
     positions.push(lipX, 0, lipZ);
     normals.push(inX / bLen, 1 / bLen, inZ / bLen);
     uvs.push(arcU, 0);
     rimAnchors.push(a0x, 0, a0z);
     vFlags.push(1.0, 1.0, 0.0, 0.0);
 
-    // Fila 1: Arista interior tras bisel
     positions.push(px, bevelY, pz);
     normals.push(inX, 0, inZ);
     uvs.push(arcU, topBevel / thickness);
     rimAnchors.push(a1x, 0, a1z);
     vFlags.push(1.0, 1.0, topBevel / thickness, 0.0);
 
-    // Fila 2: Base a -40 mm sellada con 2020sink
     positions.push(px, bottomY, pz);
     normals.push(inX, 0, inZ);
     uvs.push(arcU, 1.0);

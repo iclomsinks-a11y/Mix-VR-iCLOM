@@ -52,6 +52,12 @@ namespace iCLOM.MixVR
         private MeshRenderer _cutoutMeshRenderer;
         private Mesh _cutoutMesh;
 
+        // Tapa continua sin hueco abierto (activa cuando iCLOM está cerrado <= 1°)
+        private GameObject _closedCapObject;
+        private MeshFilter _closedCapFilter;
+        private MeshRenderer _closedCapRenderer;
+        private Mesh _closedCapMesh;
+
         // Buffers reutilizables pre-alocados (evita basura en memoria si se regenera el contorno)
         private readonly List<Vector3> _vertices = new List<Vector3>(256);
         private readonly List<Vector3> _normals = new List<Vector3>(256);
@@ -66,6 +72,7 @@ namespace iCLOM.MixVR
 
         private bool _isInitialized;
         private bool _isVisible = true;
+        private bool _isCutoutOpen; // false cuando doorAngle <= 1° (tapa continua); true cuando doorAngle > 1° (hueco 40 mm)
 
         public float CountertopThicknessMeters => countertopThicknessMeters;
         public Vector2 CutoutHalfExtentsXZ => _cutoutHalfExtentsXZ;
@@ -81,6 +88,11 @@ namespace iCLOM.MixVR
             if (_cutoutMesh != null)
             {
                 Destroy(_cutoutMesh);
+            }
+
+            if (_closedCapMesh != null)
+            {
+                Destroy(_closedCapMesh);
             }
         }
 
@@ -109,7 +121,26 @@ namespace iCLOM.MixVR
                 _cutoutMeshRenderer.sharedMaterial = inpaintingController.InpaintMaterial;
             }
 
+            _closedCapMesh = new Mesh { name = "iCLOM_ClosedContinuousInpaintCap_Mesh" };
+
+            _closedCapObject = new GameObject("iCLOM_ClosedContinuousInpaintCap");
+            _closedCapObject.transform.SetParent(transform, false);
+            _closedCapObject.layer = diminishedSurfaceLayer;
+
+            _closedCapFilter = _closedCapObject.AddComponent<MeshFilter>();
+            _closedCapFilter.sharedMesh = _closedCapMesh;
+
+            _closedCapRenderer = _closedCapObject.AddComponent<MeshRenderer>();
+            _closedCapRenderer.shadowCastingMode = ShadowCastingMode.Off;
+            _closedCapRenderer.receiveShadows = true;
+
+            if (inpaintingController != null && inpaintingController.InpaintMaterial != null)
+            {
+                _closedCapRenderer.sharedMaterial = inpaintingController.InpaintMaterial;
+            }
+
             _cutoutMeshObject.SetActive(false);
+            _closedCapObject.SetActive(false);
             _isInitialized = true;
         }
 
@@ -125,6 +156,7 @@ namespace iCLOM.MixVR
             if (inpaintingController != null && inpaintingController.InpaintMaterial != null)
             {
                 _cutoutMeshRenderer.sharedMaterial = inpaintingController.InpaintMaterial;
+                _closedCapRenderer.sharedMaterial = inpaintingController.InpaintMaterial;
             }
 
             if (sink2020Transform != null && assemblyRootTransform != null)
@@ -133,7 +165,11 @@ namespace iCLOM.MixVR
             }
 
             RebuildProcedural40mmCutoutMesh();
-            _cutoutMeshObject.SetActive(_isVisible);
+            RebuildClosedContinuousCapMesh();
+
+            _cutoutMeshObject.SetActive(true);
+            _closedCapObject.SetActive(true);
+            ApplyRendererStates();
             SyncCutoutToInpaintingShader();
         }
 
@@ -426,6 +462,96 @@ namespace iCLOM.MixVR
         }
 
         /// <summary>
+        /// Construye la tapa continua cerrada (sin hueco abierto) a y = -0.001 m (-1 mm anti Z-fighting)
+        /// para que cuando iCLOM esté cerrado (doorAngle <= 1°) la encimera reconstruida sea una superficie
+        /// continua al 100 % bajo Sheet V 1.0 y Sheet V 2.0 cubriendo por completo el fregadero antiguo.
+        /// </summary>
+        private void RebuildClosedContinuousCapMesh()
+        {
+            if (_perimeterPoints == null || _perimeterPoints.Length < 4 || _closedCapMesh == null)
+            {
+                return;
+            }
+
+            int ringCount = _perimeterPoints.Length;
+            const float capY = -0.001f;
+
+            _vertices.Clear();
+            _normals.Clear();
+            _uvs.Clear();
+            _rimAnchors.Clear();
+            _colors.Clear();
+            _triangles.Clear();
+
+            Color solidCapColor = new Color(0f, 0f, 1f, 1f);
+            Color outerFadeColor = new Color(0f, 0f, 1f, 0f);
+
+            // Índice 0: centro sólido continuo del antiguo hueco
+            Vector3 centerPos = new Vector3(_cutoutLocalCenterXZ.x, capY, _cutoutLocalCenterXZ.y);
+            _vertices.Add(centerPos);
+            _normals.Add(Vector3.up);
+            _uvs.Add(new Vector2(centerPos.x, centerPos.z));
+            _rimAnchors.Add(centerPos);
+            _colors.Add(solidCapColor);
+
+            const int ringBase = 1;
+            for (int i = 0; i < ringCount; i++)
+            {
+                Vector2 innerPt = _perimeterPoints[i];
+                Vector2 outDir = _perimeterOutwardNormals[i];
+
+                Vector3 innerPos = new Vector3(innerPt.x, capY, innerPt.y);
+                Vector3 outerPos = new Vector3(
+                    innerPt.x + outDir.x * outerCleanDeckMarginMeters.x,
+                    capY,
+                    innerPt.y + outDir.y * outerCleanDeckMarginMeters.y);
+
+                _vertices.Add(innerPos);
+                _normals.Add(Vector3.up);
+                _uvs.Add(new Vector2(innerPos.x, innerPos.z));
+                _rimAnchors.Add(innerPos);
+                _colors.Add(solidCapColor);
+
+                _vertices.Add(outerPos);
+                _normals.Add(Vector3.up);
+                _uvs.Add(new Vector2(outerPos.x, outerPos.z));
+                _rimAnchors.Add(outerPos);
+                _colors.Add(outerFadeColor);
+            }
+
+            for (int i = 0; i < ringCount - 1; i++)
+            {
+                int innerCurr = ringBase + i * 2;
+                int outerCurr = innerCurr + 1;
+                int innerNext = innerCurr + 2;
+                int outerNext = innerCurr + 3;
+
+                // Abanico central continuo hacia +Y
+                _triangles.Add(0);
+                _triangles.Add(innerCurr);
+                _triangles.Add(innerNext);
+
+                // Faldón exterior con fundido perimetral hacia +Y
+                _triangles.Add(innerCurr);
+                _triangles.Add(outerCurr);
+                _triangles.Add(innerNext);
+
+                _triangles.Add(innerNext);
+                _triangles.Add(outerCurr);
+                _triangles.Add(outerNext);
+            }
+
+            _closedCapMesh.Clear();
+            _closedCapMesh.SetVertices(_vertices);
+            _closedCapMesh.SetNormals(_normals);
+            _closedCapMesh.SetUVs(0, _uvs);
+            _closedCapMesh.SetUVs(1, _rimAnchors);
+            _closedCapMesh.SetColors(_colors);
+            _closedCapMesh.SetTriangles(_triangles, 0);
+            _closedCapMesh.RecalculateBounds();
+        }
+
+        /// <summary>
         /// Sincroniza sin alocaciones la pose mundial del hueco de 40 mm hacia el shader DiminishedCountertopInpaint
         /// cada vez que el usuario coloca, arrastra o rota iCLOM sobre la encimera.
         /// </summary>
@@ -442,8 +568,10 @@ namespace iCLOM.MixVR
                 0.22f,
                 _cutoutHalfExtentsXZ.y + outerCleanDeckMarginMeters.y);
 
+            bool perforateHoleNow = _isVisible && _isCutoutOpen && _cutoutMeshObject != null && _cutoutMeshObject.activeInHierarchy;
+
             inpaintingController.UpdateUndermountCutout(
-                _isVisible && _cutoutMeshObject != null && _cutoutMeshObject.activeInHierarchy,
+                perforateHoleNow,
                 worldCutoutCenter,
                 transform.right,
                 transform.forward,
@@ -454,16 +582,41 @@ namespace iCLOM.MixVR
         }
 
         /// <summary>
-        /// Oculta o muestra al instante el recorte biselado de 40 mm para el modo comparador "Antes / Después".
+        /// Conmuta en 0 ms entre tapa continua cerrada (doorAngle <= 1°) y hueco abierto con canto de 40 mm (doorAngle > 1°).
+        /// Cero alocaciones de memoria.
+        /// </summary>
+        public void SetCutoutOpenState(bool isOpenAboveOneDegree)
+        {
+            if (_isCutoutOpen == isOpenAboveOneDegree)
+            {
+                return;
+            }
+
+            _isCutoutOpen = isOpenAboveOneDegree;
+            ApplyRendererStates();
+            SyncCutoutToInpaintingShader();
+        }
+
+        private void ApplyRendererStates()
+        {
+            if (_cutoutMeshRenderer != null)
+            {
+                _cutoutMeshRenderer.enabled = _isVisible && _isCutoutOpen;
+            }
+
+            if (_closedCapRenderer != null)
+            {
+                _closedCapRenderer.enabled = _isVisible && !_isCutoutOpen;
+            }
+        }
+
+        /// <summary>
+        /// Oculta o muestra al instante el recorte biselado de 40 mm / tapa continua para el modo comparador "Antes / Después".
         /// </summary>
         public void SetCutoutVisibleInMemory(bool visible)
         {
             _isVisible = visible;
-            if (_cutoutMeshRenderer != null)
-            {
-                _cutoutMeshRenderer.enabled = visible;
-            }
-
+            ApplyRendererStates();
             SyncCutoutToInpaintingShader();
         }
     }
