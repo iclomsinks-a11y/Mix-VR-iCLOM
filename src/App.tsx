@@ -186,6 +186,21 @@ export function App() {
       {/* Lienzo 3D WebGL (Diminished Reality + Recorte 40 mm + Ensamblaje iCLOM) */}
       <div ref={stageRef} className="webgl-stage" />
 
+      {/* Logo oficial flotante iCLOM (esquina superior izquierda) -> redirige a www.iclom.com */}
+      <a
+        href="https://www.iclom.com"
+        className={`glass-pill floating-logo-link ${cleanViewHidden ? 'clean-hidden' : ''}`}
+        title="Ir a www.iclom.com"
+        aria-label="Visitar web oficial www.iclom.com"
+      >
+        <img
+          src="/iclom-logo.png"
+          alt="iCLOM"
+          className="floating-logo-img"
+          draggable={false}
+        />
+      </a>
+
       {/* Conmutador flotante minimalista de Cámara AR en esquina superior derecha (sin barras superiores) */}
       <button
         type="button"

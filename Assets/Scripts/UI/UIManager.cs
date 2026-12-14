@@ -22,6 +22,13 @@ namespace iCLOM.MixVR
         [SerializeField] private iCLOMInteractionController iclomController;
         [SerializeField] private ComparisonManager comparisonManager;
 
+        [Header("Marca y Enlace Corporativo iCLOM")]
+        [Tooltip("Botón flotante con el logotipo oficial Assets/Textures/iclom_logo.png.")]
+        [SerializeField] private Button brandLogoButton;
+
+        [Tooltip("URL corporativa oficial abierta al pulsar el logotipo iCLOM.")]
+        [SerializeField] private string brandWebsiteUrl = "https://www.iclom.com";
+
         [Header("Contenedor Flotante Inferior (Glassmorphism Dock)")]
         [Tooltip("RectTransform de la píldora flotante inferior (dentro del contenedor con SafeAreaFitter).")]
         [SerializeField] private RectTransform bottomFloatingDock;
@@ -194,6 +201,11 @@ namespace iCLOM.MixVR
 
         private void BindButtonCallbacks()
         {
+            if (brandLogoButton != null)
+            {
+                brandLogoButton.onClick.AddListener(OnBrandLogoClicked);
+            }
+
             if (openCloseButton != null)
             {
                 openCloseButton.onClick.AddListener(OnOpenCloseClicked);
@@ -446,6 +458,17 @@ namespace iCLOM.MixVR
         // ==============================================================================
         // ACCIONES DE LOS 4 BOTONES FLOTANTES Y MODO VISTA LIMPIA
         // ==============================================================================
+
+        /// <summary>
+        /// Redirige al navegador externo hacia la web oficial www.iclom.com al pulsar el logotipo.
+        /// </summary>
+        public void OnBrandLogoClicked()
+        {
+            if (!string.IsNullOrEmpty(brandWebsiteUrl))
+            {
+                Application.OpenURL(brandWebsiteUrl);
+            }
+        }
 
         /// <summary>
         /// Botón 1: [Abrir / Cerrar iCLOM]

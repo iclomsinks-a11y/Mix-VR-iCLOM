@@ -218,6 +218,46 @@ body,
   cursor: pointer;
 }
 
+/* Logo flotante superior izquierdo Glassmorphism (redirige a www.iclom.com) */
+.floating-logo-link {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  left: calc(env(safe-area-inset-left, 0px) + 14px);
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 15px;
+  border-radius: 999px;
+  text-decoration: none;
+  cursor: pointer;
+  transition: opacity 0.24s ease, transform 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+}
+
+.floating-logo-link:hover {
+  background: rgba(24, 28, 38, 0.84);
+  border-color: rgba(255, 255, 255, 0.34);
+  transform: translateY(-1px);
+}
+
+.floating-logo-link:active {
+  transform: scale(0.95);
+}
+
+.floating-logo-link.clean-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-20px);
+}
+
+.floating-logo-img {
+  height: 18px;
+  width: auto;
+  display: block;
+  object-fit: contain;
+  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.45));
+}
+
 /* Pill discreto de activación de cámara AR (sin barras superiores) */
 .floating-cam-badge {
   position: fixed;
