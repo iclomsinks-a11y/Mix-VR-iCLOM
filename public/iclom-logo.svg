@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="60 32 894 172" fill="none">
+  <defs>
+    <linearGradient id="iclomPlatinum" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5F7FA" />
+      <stop offset="48%" stop-color="#DCE1E8" />
+      <stop offset="100%" stop-color="#EDEFF4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Isotipo iCLOM: Punto superior rectangular + tallo vertical con codo circular exacto R71/R34 y barra horizontal -->
+  <rect x="72" y="47" width="37" height="20" rx="1.2" fill="url(#iclomPlatinum)" />
+  <path
+    d="M 72 85
+       H 109
+       V 119
+       A 34 34 0 0 0 143 153
+       H 355
+       V 190
+       H 143
+       A 71 71 0 0 1 72 119
+       Z"
+    fill="url(#iclomPlatinum)"
+  />
+
+  <!-- Letra V: Diagonales rectas de corte láser con base interior y exterior planas -->
+  <path
+    d="M 413 42
+       H 456.5
+       L 516.5 155
+       H 552
+       L 622.5 42
+       H 671.5
+       L 571 193
+       H 499
+       Z"
+    fill="url(#iclomPlatinum)"
+  />
+
+  <!-- Letra R: Geometría industrial limpia con asta recta, lóbulo Bézier continuo y pata curva precisa -->
+  <path
+    fill-rule="evenodd"
+    clip-rule="evenodd"
+    d="M 759 42
+       H 872
+       C 918 42, 943 60, 943 87.5
+       C 943 109, 930 123.5, 909 129
+       C 927 134, 937.5 150, 938.5 193
+       H 908.5
+       C 907 154, 897 135, 871 135
+       H 798
+       V 193
+       H 759
+       Z
+       M 798 63.5
+       H 867
+       C 891 63.5, 904 73, 904 88.5
+       C 904 104, 891 113.5, 867 113.5
+       H 798
+       Z"
+    fill="url(#iclomPlatinum)"
+  />
+</svg>

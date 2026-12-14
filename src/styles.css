@@ -218,16 +218,17 @@ body,
   cursor: pointer;
 }
 
-/* Logo flotante superior izquierdo Glassmorphism (redirige a www.iclom.com) */
+/* Logo flotante centrado arriba Glassmorphism (redirige a www.iclom.com) */
 .floating-logo-link {
   position: fixed;
   top: calc(env(safe-area-inset-top, 0px) + 14px);
-  left: calc(env(safe-area-inset-left, 0px) + 14px);
-  z-index: 20;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 21;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 9px 15px;
+  padding: 10px 22px;
   border-radius: 999px;
   text-decoration: none;
   cursor: pointer;
@@ -235,27 +236,27 @@ body,
 }
 
 .floating-logo-link:hover {
-  background: rgba(24, 28, 38, 0.84);
-  border-color: rgba(255, 255, 255, 0.34);
-  transform: translateY(-1px);
+  background: rgba(24, 28, 38, 0.86);
+  border-color: rgba(255, 255, 255, 0.36);
+  transform: translate(-50%, -1px);
 }
 
 .floating-logo-link:active {
-  transform: scale(0.95);
+  transform: translateX(-50%) scale(0.96);
 }
 
 .floating-logo-link.clean-hidden {
   opacity: 0;
   pointer-events: none;
-  transform: translateY(-20px);
+  transform: translate(-50%, -22px);
 }
 
 .floating-logo-img {
-  height: 18px;
+  height: 20px;
   width: auto;
   display: block;
   object-fit: contain;
-  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.45));
+  filter: drop-shadow(0 1px 5px rgba(0, 0, 0, 0.48));
 }
 
 /* Pill discreto de activación de cámara AR (sin barras superiores) */
@@ -294,6 +295,18 @@ body,
 }
 
 @media (max-width: 560px) {
+  .floating-logo-link {
+    padding: 9px 18px;
+  }
+  .floating-logo-img {
+    height: 17px;
+  }
+  .floating-cam-badge {
+    padding: 10px 11px;
+  }
+  .floating-cam-badge span {
+    display: none;
+  }
   .dock-btn span.btn-label {
     display: none;
   }

@@ -22,8 +22,8 @@ namespace iCLOM.MixVR
         [SerializeField] private iCLOMInteractionController iclomController;
         [SerializeField] private ComparisonManager comparisonManager;
 
-        [Header("Marca y Enlace Corporativo iCLOM")]
-        [Tooltip("Botón flotante con el logotipo oficial Assets/Textures/iclom_logo.png.")]
+        [Header("Marca y Enlace Corporativo iCLOM VR (Centrado Arriba)")]
+        [Tooltip("Botón flotante centrado en el borde superior (Anchor Top-Center) con Assets/Textures/iclom_logo.png.")]
         [SerializeField] private Button brandLogoButton;
 
         [Tooltip("URL corporativa oficial abierta al pulsar el logotipo iCLOM.")]
@@ -120,6 +120,7 @@ namespace iCLOM.MixVR
         private void Awake()
         {
             ConfigureEdgeToEdgeFullScreen();
+            EnsureBrandLogoTopCentered();
 
             if (bottomFloatingDock != null)
             {
@@ -165,6 +166,26 @@ namespace iCLOM.MixVR
             if (_runtimeDockGlassMaterial != null)
             {
                 Destroy(_runtimeDockGlassMaterial);
+            }
+        }
+
+        /// <summary>
+        /// Garantiza que el botón del logotipo iCLOM VR quede anclado exactamente en el centro superior (Top-Center).
+        /// </summary>
+        private void EnsureBrandLogoTopCentered()
+        {
+            if (brandLogoButton == null)
+            {
+                return;
+            }
+
+            RectTransform rt = brandLogoButton.GetComponent<RectTransform>();
+            if (rt != null)
+            {
+                rt.anchorMin = new Vector2(0.5f, 1.0f);
+                rt.anchorMax = new Vector2(0.5f, 1.0f);
+                rt.pivot = new Vector2(0.5f, 1.0f);
+                rt.anchoredPosition = new Vector2(0f, -28f);
             }
         }
 
