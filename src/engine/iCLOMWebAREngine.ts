@@ -7,6 +7,7 @@ import {
   buildClosedContinuousCountertopCapGeometry,
   buildDepthPortalOccluderGeometry
 } from './CountertopCutoutMesh';
+import type { KitchenPhotoAnalysis, Point2D } from './PhotoInpaintProcessor';
 
 export interface SheetPBRPreset {
   id: string;
@@ -169,6 +170,12 @@ export class iCLOMWebAREngine {
   private camOrbitYaw = 0;
   private camOrbitPitch = 0.62;
   private camDistance = 1.02;
+  private isPhotoCalibratedMode = false;
+  private photoTexture: THREE.CanvasTexture | null = null;
+
+  // Dimensiones físicas base (metros) de la puerta cerrada de iCLOM medidas sobre el CAD cargado
+  private baseClosedDoorWidth = 0.548;
+  private baseClosedDoorDepth = 0.397;
 
   private rafId = 0;
   private lastFrameTime = performance.now();
@@ -438,11 +445,16 @@ export class iCLOMWebAREngine {
       const sinkCenter = sinkBox.getCenter(new THREE.Vector3());
       const sinkSize = sinkBox.getSize(new THREE.Vector3());
 
-      // Medimos cota superior de las láminas cerradas para que queden exactamente a ras (y = 0)
+      // Medimos cota superior y dimensiones físicas exactas de la puerta cerrada de iCLOM
       let topFlushY = sinkBox.max.y + 0.04;
       if (this.doorPivot) {
         const doorBox = new THREE.Box3().setFromObject(this.doorPivot);
+        const doorSize = doorBox.getSize(new THREE.Vector3());
         topFlushY = doorBox.max.y;
+        if (doorSize.x > 0.2 && doorSize.z > 0.15) {
+          this.baseClosedDoorWidth = doorSize.x;
+          this.baseClosedDoorDepth = doorSize.z;
+        }
       }
 
       this.assemblyOffsetGroup.position.set(-sinkCenter.x, -topFlushY, -sinkCenter.z);
@@ -857,8 +869,193 @@ export class iCLOMWebAREngine {
   }
 
   /**
-   * Devuelve la posición actual del ancla en coordenadas normalizadas (0..1) de pantalla.
+   * Calibra la cámara 3D y coloca iCLOM cerrado sobre una fotografía capturada:
+   * 1) Aplica distancia focal, altura de trípode, distancia y ángulos X (pitch), Y (yaw) y Z (roll).
+   * 2) Desproyecta las 4 esquinas en perspectiva del hueco detectado (sinkQuad) sobre el plano de encimera y = 0.
+   * 3) Ajusta centro, orientación Y paralela al hueco real y escala X/Z exacta al tamaño del hueco + 5 % de margen (× 1.05).
    */
+  public calibrateAndPlaceOnCapturedPhoto(
+    analysis: KitchenPhotoAnalysis,
+    cleanPhotoCanvas: HTMLCanvasElement
+  ): {
+    tripodHeightM: number;
+    distanceM: number;
+    pitchXDeg: number;
+    yawYDeg: number;
+    rollZDeg: number;
+    scaleMarginPct: number;
+  } {
+    this.isPhotoCalibratedMode = true;
+
+    // 1. Vinculamos la foto limpia (sin grifería) al shader de encimera para muestreo 1:1 en el canto de 40 mm y tapa
+    if (this.photoTexture) {
+      this.photoTexture.dispose();
+    }
+    this.photoTexture = new THREE.CanvasTexture(cleanPhotoCanvas);
+    this.photoTexture.colorSpace = THREE.SRGBColorSpace;
+    this.photoTexture.minFilter = THREE.LinearFilter;
+    this.photoTexture.magFilter = THREE.LinearFilter;
+    this.inpaintMaterial.uniforms.uCameraTex.value = this.photoTexture;
+    this.inpaintMaterial.uniforms.uHasLiveCamera.value = 1.0;
+
+    // Sincronizamos el tono real de encimera reconocido por IA
+    this.inpaintMaterial.uniforms.uBaseStoneColor.value.set(analysis.countertopColorHex);
+    for (let i = 0; i < this.sheetV1Materials.length; i++) {
+      if (this.sheetV1MimicLive) {
+        this.sheetV1Materials[i].color.set(analysis.countertopColorHex);
+      }
+    }
+
+    const viewW = Math.max(1, this.container.clientWidth);
+    const viewH = Math.max(1, this.container.clientHeight);
+    const aspect = viewW / viewH;
+
+    const geom = analysis.cameraGeometry;
+    const pitchRad = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(geom.angleX_pitchDeg, 12, 78));
+    const rollRad = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(geom.angleZ_rollDeg, -18, 18));
+    const dist = THREE.MathUtils.clamp(geom.distanceMeters, 0.55, 3.2);
+
+    // Conversión de focal equivalente 35mm a FOV vertical respetando orientación vertical móvil o apaisada
+    const sensorVerticalMm = aspect < 1 ? 36 : 24;
+    const fovDeg = THREE.MathUtils.clamp(
+      (2 * Math.atan(sensorVerticalMm / (2 * Math.max(18, geom.focalLengthMm))) * 180) / Math.PI,
+      30,
+      74
+    );
+
+    this.camera.fov = fovDeg;
+    this.camera.aspect = aspect;
+    this.camera.updateProjectionMatrix();
+
+    // Posicionamos la cámara virtual según la altura sobre encimera (pitch + distancia de trípode) mirando a y=0
+    const camY = Math.max(0.18, Math.sin(pitchRad) * dist);
+    const camHorizZ = Math.max(0.22, Math.cos(pitchRad) * dist);
+
+    this.camera.up.set(Math.sin(rollRad), Math.cos(rollRad), 0).normalize();
+    this.camera.position.set(0, camY, camHorizZ);
+    this.camera.lookAt(0, 0, 0);
+    this.camera.updateMatrixWorld(true);
+
+    // 2. Transformamos las 4 esquinas normalizadas de la foto (0..1) a NDC de pantalla (-1..+1) respetando object-fit: cover
+    const imgW = cleanPhotoCanvas.width;
+    const imgH = cleanPhotoCanvas.height;
+    const imgAspect = imgW / imgH;
+
+    const imageUVToScreenNDC = (pt: Point2D): THREE.Vector2 => {
+      let screenU = pt.x;
+      let screenV = pt.y;
+      if (imgAspect > aspect) {
+        // La foto es más ancha que la pantalla: recortada lateralmente
+        const visibleWidthRatio = aspect / imgAspect;
+        const leftCrop = (1 - visibleWidthRatio) * 0.5;
+        screenU = (pt.x - leftCrop) / visibleWidthRatio;
+      } else {
+        // La foto es más alta que la pantalla: recortada arriba/abajo
+        const visibleHeightRatio = imgAspect / aspect;
+        const topCrop = (1 - visibleHeightRatio) * 0.5;
+        screenV = (pt.y - topCrop) / visibleHeightRatio;
+      }
+      return new THREE.Vector2(screenU * 2 - 1, -(screenV * 2 - 1));
+    };
+
+    const unprojectToCountertopPlane = (pt: Point2D, fallback: THREE.Vector3): THREE.Vector3 => {
+      const ndc = imageUVToScreenNDC(pt);
+      this.raycaster.setFromCamera(ndc, this.camera);
+      const out = new THREE.Vector3();
+      const hit = this.raycaster.ray.intersectPlane(this.countertopMathPlane, out);
+      if (!hit || out.length() > 6.5) {
+        return fallback.clone();
+      }
+      return out;
+    };
+
+    const pFL = unprojectToCountertopPlane(analysis.sinkQuad.frontLeft, new THREE.Vector3(-0.28, 0, 0.2));
+    const pBL = unprojectToCountertopPlane(analysis.sinkQuad.backLeft, new THREE.Vector3(-0.28, 0, -0.2));
+    const pBR = unprojectToCountertopPlane(analysis.sinkQuad.backRight, new THREE.Vector3(0.28, 0, -0.2));
+    const pFR = unprojectToCountertopPlane(analysis.sinkQuad.frontRight, new THREE.Vector3(0.28, 0, 0.2));
+
+    // 3. Centro 3D exacto del hueco del fregadero sobre el plano de la encimera
+    const center3D = new THREE.Vector3()
+      .add(pFL)
+      .add(pBL)
+      .add(pBR)
+      .add(pFR)
+      .multiplyScalar(0.25);
+
+    // 4. Orientación horizontal exacta (ángulo Y) paralela a los bordes delantero y trasero del fregadero real
+    const frontEdge = new THREE.Vector3().subVectors(pFR, pFL);
+    const backEdge = new THREE.Vector3().subVectors(pBR, pBL);
+    const avgRight = new THREE.Vector3().addVectors(frontEdge, backEdge);
+
+    let computedYawRad = THREE.MathUtils.degToRad(-geom.angleY_yawDeg * 0.35);
+    if (avgRight.lengthSq() > 0.0004) {
+      avgRight.normalize();
+      computedYawRad = -Math.atan2(avgRight.z, avgRight.x);
+    }
+
+    // 5. Escala exacta para cubrir el ancho y fondo 3D del hueco detectado + MARGEN EXACTO DEL +5 % (× 1.05)
+    const MARGIN_5_PERCENT = 1.05;
+    const measuredWidth3D = Math.max(0.24, (pFL.distanceTo(pFR) + pBL.distanceTo(pBR)) * 0.5);
+    const measuredDepth3D = Math.max(0.18, (pFL.distanceTo(pBL) + pFR.distanceTo(pBR)) * 0.5);
+
+    const scaleX = THREE.MathUtils.clamp(
+      (measuredWidth3D / Math.max(0.2, this.baseClosedDoorWidth)) * MARGIN_5_PERCENT,
+      0.45,
+      2.35
+    );
+    const scaleZ = THREE.MathUtils.clamp(
+      (measuredDepth3D / Math.max(0.15, this.baseClosedDoorDepth)) * MARGIN_5_PERCENT,
+      0.45,
+      2.15
+    );
+    const scaleY = (scaleX + scaleZ) * 0.5;
+
+    this.anchorGroup.position.set(center3D.x, 0, center3D.z);
+    this.anchorGroup.rotation.set(0, computedYawRad, 0);
+    this.anchorGroup.scale.set(scaleX, scaleY, scaleZ);
+
+    // 6. Colocamos iCLOM estrictamente CERRADO (0°) tapando el hueco (2020sink permanece 100% oculto hasta abrir)
+    this.setOpenState(false);
+    this.currentDoorAngle = 0;
+    this.targetDoorAngle = 0;
+    this.syncClosedVsOpenVisibility(false);
+    this.setScanningHideState(false);
+
+    return {
+      tripodHeightM: Number(geom.tripodHeightMeters.toFixed(2)),
+      distanceM: Number(dist.toFixed(2)),
+      pitchXDeg: Math.round(geom.angleX_pitchDeg),
+      yawYDeg: Math.round(THREE.MathUtils.radToDeg(computedYawRad)),
+      rollZDeg: Number(geom.angleZ_rollDeg.toFixed(1)),
+      scaleMarginPct: 5
+    };
+  }
+
+  /**
+   * Sale del Modo Foto calibrada restaurando los parámetros estándar de cámara orbital / AR en vivo.
+   */
+  public exitCapturedPhotoMode(): void {
+    this.isPhotoCalibratedMode = false;
+    if (this.photoTexture) {
+      this.photoTexture.dispose();
+      this.photoTexture = null;
+    }
+    this.camera.up.set(0, 1, 0);
+    this.camera.fov = 46;
+    this.camera.updateProjectionMatrix();
+    this.anchorGroup.position.set(0, 0, 0);
+    this.anchorGroup.rotation.set(0, 0, 0);
+    this.anchorGroup.scale.setScalar(1);
+    this.updateCameraPose();
+
+    if (this.videoTexture) {
+      this.inpaintMaterial.uniforms.uCameraTex.value = this.videoTexture;
+      this.inpaintMaterial.uniforms.uHasLiveCamera.value = 1.0;
+    } else {
+      this.inpaintMaterial.uniforms.uCameraTex.value = null;
+      this.inpaintMaterial.uniforms.uHasLiveCamera.value = 0.0;
+    }
+  }
   public getAnchorScreenNormalized(): { normX: number; normY: number } {
     const projected = this.anchorGroup.position.clone().project(this.camera);
     return {
@@ -996,7 +1193,8 @@ export class iCLOMWebAREngine {
         const norm = this.getAnchorScreenNormalized();
         this.callbacks.onManualAnchorMove?.(norm.normX, norm.normY);
       }
-    } else if (this.dragMode === 'orbit') {
+    } else if (this.dragMode === 'orbit' && !this.isPhotoCalibratedMode) {
+      // En modo Foto Calibrada bloqueamos la órbita de cámara para no romper la perspectiva fotogramétrica del trípode
       this.camOrbitYaw -= dx * 0.006;
       this.camOrbitPitch = THREE.MathUtils.clamp(this.camOrbitPitch + dy * 0.005, 0.2, 1.25);
       this.updateCameraPose();
