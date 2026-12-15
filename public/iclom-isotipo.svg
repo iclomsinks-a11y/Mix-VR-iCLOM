@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="62 38 304 162" fill="none">
+  <defs>
+    <linearGradient id="iclomIsoPlatinum" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F6F8FB" />
+      <stop offset="50%" stop-color="#DCE1E8" />
+      <stop offset="100%" stop-color="#EEF1F6" />
+    </linearGradient>
+  </defs>
+  <!-- Primera imagen original del logo iCLOM (isotipo puro con perfiles vectoriales limpios) -->
+  <rect x="72" y="47" width="37" height="20" rx="1.2" fill="url(#iclomIsoPlatinum)" />
+  <path
+    d="M 72 85
+       H 109
+       V 119
+       A 34 34 0 0 0 143 153
+       H 355
+       V 190
+       H 143
+       A 71 71 0 0 1 72 119
+       Z"
+    fill="url(#iclomIsoPlatinum)"
+  />
+</svg>

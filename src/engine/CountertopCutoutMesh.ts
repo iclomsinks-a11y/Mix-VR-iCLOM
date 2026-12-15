@@ -268,33 +268,66 @@ export function build40mmUndermountCutoutGeometry(
 }
 
 /**
- * Construye el parche vertical trasero de salpicadero limpio (Diminished Reality sobre la pared)
- * para cubrir el hueco vertical donde estaba el cuerpo alto del grifo convencional.
+ * Construye la Máscara Oclusora de Profundidad Invisible (Depth-Only Portal Occluder):
+ * Se extiende ampliamente alrededor del perímetro exacto del hueco recortado con colorWrite=false y depthWrite=true.
+ * No dibuja ningún píxel ni altera el vídeo real de la cocina, pero recorta en el Z-Buffer toda la cara exterior
+ * e inferior de la cubeta 2020sink para que el fregadero SOLO pueda verse mirando a través del hueco de la encimera.
  */
-export function buildVerticalBacksplashInpaintGeometry(width = 0.72, height = 0.44): THREE.BufferGeometry {
-  const hw = width * 0.5;
-  const positions = [
-    -hw, 0, 0,
-     hw, 0, 0,
-    -hw, height, 0,
-     hw, height, 0
-  ];
-  const normals = [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
-  const uvs = [0, 0, 1, 0, 0, 1, 1, 1];
-  const rimAnchors = [...positions];
-  const vFlags = [
-    0.92, 0.0, 0.0, 1.0,
-    0.92, 0.0, 0.0, 1.0,
-    0.0,  0.0, 0.0, 1.0,
-    0.0,  0.0, 0.0, 1.0
-  ];
+export function buildDepthPortalOccluderGeometry(
+  dims: UndermountCutoutDimensions,
+  outerExtent = 2.4,
+  cornerSubdivisions = 10
+): THREE.BufferGeometry {
+  const ptsPerCorner = Math.max(3, cornerSubdivisions + 1);
+  const ringCount = ptsPerCorner * 4 + 1;
+
+  const r = Math.min(dims.cornerRadiusMeters, Math.min(dims.halfWidthX, dims.halfDepthZ) * 0.85);
+  const boxX = dims.halfWidthX - r;
+  const boxZ = dims.halfDepthZ - r;
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  // y ligeramente por debajo de 0 (-0.0004 m) para no interferir con las láminas superiores
+  // pero tapar en profundidad cualquier geometría exterior de 2020sink que esté bajo encimera (<= -0.04 m)
+  const occY = -0.0004;
+
+  for (let c = 0; c < 4; c++) {
+    const startAngle = c * (Math.PI * 0.5);
+    const cx = c === 0 || c === 3 ? boxX : -boxX;
+    const cz = c === 0 || c === 1 ? boxZ : -boxZ;
+
+    for (let s = 0; s < ptsPerCorner; s++) {
+      const t = s / (ptsPerCorner - 1);
+      const ang = startAngle + t * (Math.PI * 0.5);
+      const dx = Math.cos(ang);
+      const dz = Math.sin(ang);
+
+      const ix = dims.centerX + cx + dx * r;
+      const iz = dims.centerZ + cz + dz * r;
+      const ox = ix + dx * outerExtent;
+      const oz = iz + dz * outerExtent;
+
+      positions.push(ix, occY, iz);
+      positions.push(ox, occY, oz);
+    }
+  }
+
+  // Cerramos costura con el primer par de vértices
+  positions.push(positions[0], positions[1], positions[2]);
+  positions.push(positions[3], positions[4], positions[5]);
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    const i0 = i * 2;
+    const i1 = i0 + 1;
+    const i2 = i0 + 2;
+    const i3 = i0 + 3;
+    indices.push(i0, i2, i1, i2, i3, i1);
+  }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setAttribute('rimAnchor', new THREE.Float32BufferAttribute(rimAnchors, 3));
-  geo.setAttribute('vFlags', new THREE.Float32BufferAttribute(vFlags, 4));
-  geo.setIndex([0, 1, 2, 2, 1, 3]);
+  geo.setIndex(indices);
+  geo.computeBoundingSphere();
   return geo;
 }

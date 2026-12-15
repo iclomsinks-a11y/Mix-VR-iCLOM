@@ -58,6 +58,14 @@ namespace iCLOM.MixVR
         private MeshRenderer _closedCapRenderer;
         private Mesh _closedCapMesh;
 
+        // Máscara Oclusora de Profundidad tipo Portal (ColorMask 0, ZWrite On) para que 2020sink
+        // SOLO se vea mirando a través de la boca del hueco de la encimera y jamás sobresalga por fuera
+        private GameObject _depthPortalObject;
+        private MeshFilter _depthPortalFilter;
+        private MeshRenderer _depthPortalRenderer;
+        private Mesh _depthPortalMesh;
+        private Material _depthPortalMaterial;
+
         // Buffers reutilizables pre-alocados (evita basura en memoria si se regenera el contorno)
         private readonly List<Vector3> _vertices = new List<Vector3>(256);
         private readonly List<Vector3> _normals = new List<Vector3>(256);
@@ -93,6 +101,16 @@ namespace iCLOM.MixVR
             if (_closedCapMesh != null)
             {
                 Destroy(_closedCapMesh);
+            }
+
+            if (_depthPortalMesh != null)
+            {
+                Destroy(_depthPortalMesh);
+            }
+
+            if (_depthPortalMaterial != null)
+            {
+                Destroy(_depthPortalMaterial);
             }
         }
 
@@ -139,8 +157,28 @@ namespace iCLOM.MixVR
                 _closedCapRenderer.sharedMaterial = inpaintingController.InpaintMaterial;
             }
 
+            _depthPortalMesh = new Mesh { name = "iCLOM_DepthPortalOccluder_Mesh" };
+            _depthPortalObject = new GameObject("iCLOM_DepthPortalOccluder");
+            _depthPortalObject.transform.SetParent(transform, false);
+            _depthPortalObject.layer = diminishedSurfaceLayer;
+
+            _depthPortalFilter = _depthPortalObject.AddComponent<MeshFilter>();
+            _depthPortalFilter.sharedMesh = _depthPortalMesh;
+
+            _depthPortalRenderer = _depthPortalObject.AddComponent<MeshRenderer>();
+            _depthPortalRenderer.shadowCastingMode = ShadowCastingMode.Off;
+            _depthPortalRenderer.receiveShadows = false;
+
+            Shader portalShader = Shader.Find("iCLOM/URP/DepthPortalMask");
+            if (portalShader != null)
+            {
+                _depthPortalMaterial = new Material(portalShader) { name = "M_DepthPortalMask_Runtime" };
+                _depthPortalRenderer.sharedMaterial = _depthPortalMaterial;
+            }
+
             _cutoutMeshObject.SetActive(false);
             _closedCapObject.SetActive(false);
+            _depthPortalObject.SetActive(false);
             _isInitialized = true;
         }
 
@@ -166,9 +204,11 @@ namespace iCLOM.MixVR
 
             RebuildProcedural40mmCutoutMesh();
             RebuildClosedContinuousCapMesh();
+            RebuildDepthPortalOccluderMesh();
 
             _cutoutMeshObject.SetActive(true);
             _closedCapObject.SetActive(true);
+            _depthPortalObject.SetActive(_depthPortalMaterial != null);
             ApplyRendererStates();
             SyncCutoutToInpaintingShader();
         }
@@ -552,6 +592,59 @@ namespace iCLOM.MixVR
         }
 
         /// <summary>
+        /// Construye el plano oclusor de profundidad invisible (DepthPortalMask.shader, Queue = Geometry-15)
+        /// extendido 2.5 m alrededor del perímetro exacto del hueco para que el exterior de la cubeta 2020sink
+        /// quede oculto en el Z-buffer y 2020sink SOLO sea visible a través de la abertura del hueco.
+        /// </summary>
+        private void RebuildDepthPortalOccluderMesh()
+        {
+            if (_perimeterPoints == null || _perimeterPoints.Length < 4 || _depthPortalMesh == null)
+            {
+                return;
+            }
+
+            int ringCount = _perimeterPoints.Length;
+            const float occY = -0.0004f;
+            const float portalExtentMeters = 2.5f;
+
+            _vertices.Clear();
+            _triangles.Clear();
+
+            for (int i = 0; i < ringCount; i++)
+            {
+                Vector2 innerPt = _perimeterPoints[i];
+                Vector2 outDir = _perimeterOutwardNormals[i];
+
+                _vertices.Add(new Vector3(innerPt.x, occY, innerPt.y));
+                _vertices.Add(new Vector3(
+                    innerPt.x + outDir.x * portalExtentMeters,
+                    occY,
+                    innerPt.y + outDir.y * portalExtentMeters));
+            }
+
+            for (int i = 0; i < ringCount - 1; i++)
+            {
+                int i0 = i * 2;
+                int i1 = i0 + 1;
+                int i2 = i0 + 2;
+                int i3 = i0 + 3;
+
+                _triangles.Add(i0);
+                _triangles.Add(i1);
+                _triangles.Add(i2);
+
+                _triangles.Add(i2);
+                _triangles.Add(i1);
+                _triangles.Add(i3);
+            }
+
+            _depthPortalMesh.Clear();
+            _depthPortalMesh.SetVertices(_vertices);
+            _depthPortalMesh.SetTriangles(_triangles, 0);
+            _depthPortalMesh.RecalculateBounds();
+        }
+
+        /// <summary>
         /// Sincroniza sin alocaciones la pose mundial del hueco de 40 mm hacia el shader DiminishedCountertopInpaint
         /// cada vez que el usuario coloca, arrastra o rota iCLOM sobre la encimera.
         /// </summary>
@@ -602,6 +695,11 @@ namespace iCLOM.MixVR
             if (_cutoutMeshRenderer != null)
             {
                 _cutoutMeshRenderer.enabled = _isVisible && _isCutoutOpen;
+            }
+
+            if (_depthPortalRenderer != null)
+            {
+                _depthPortalRenderer.enabled = _isVisible && _isCutoutOpen && _depthPortalMaterial != null;
             }
 
             if (_closedCapRenderer != null)

@@ -5,7 +5,7 @@ import { createDiminishedCountertopMaterial } from '../shaders/diminishedInpaint
 import {
   build40mmUndermountCutoutGeometry,
   buildClosedContinuousCountertopCapGeometry,
-  buildVerticalBacksplashInpaintGeometry
+  buildDepthPortalOccluderGeometry
 } from './CountertopCutoutMesh';
 
 export interface SheetPBRPreset {
@@ -31,6 +31,7 @@ export type FocusInteractionMode = 'placement' | 'faucet';
 export interface EngineCallbacks {
   onLoaded?: () => void;
   onBackgroundCleanTap?: () => void;
+  onManualAnchorMove?: (normX: number, normY: number) => void;
   onKinematicsSync?: (state: {
     isOpen: boolean;
     spoutAngle: number;
@@ -40,7 +41,7 @@ export interface EngineCallbacks {
   }) => void;
 }
 
-const EXCLUDED_COUNTERTOP_TOKENS = [
+const EXCLUDED_PART_OR_COUNTERTOP_TOKENS = [
   'countertop 2020piece1',
   'countertop 2020piece 2',
   'countertop_2020piece1',
@@ -48,12 +49,27 @@ const EXCLUDED_COUNTERTOP_TOKENS = [
   'countertop 2022piece1',
   'countertop 2022piece 2',
   'encimera_con_mueble',
-  'mueble iclom'
+  'mueble iclom',
+  // Tubos internos que no deben mostrarse nunca
+  'ext tube',
+  'ext_tube',
+  'fluids tube',
+  'fluids_tube',
+  'fluids side',
+  'din 471 fluids tube',
+  'et2022',
+  'ft2022',
+  'et5x10',
+  'ft5x10',
+  'ext washer',
+  'inner pipe',
+  'latiguillo',
+  'pvc desague'
 ];
 
-function isExcludedCountertop(name: string): boolean {
+function isExcludedPartName(name: string): boolean {
   const norm = name.replace(/_/g, ' ').toLowerCase().trim();
-  return EXCLUDED_COUNTERTOP_TOKENS.some((token) => norm.includes(token.replace(/_/g, ' ')));
+  return EXCLUDED_PART_OR_COUNTERTOP_TOKENS.some((token) => norm.includes(token.replace(/_/g, ' ')));
 }
 
 /**
@@ -95,9 +111,12 @@ export class iCLOMWebAREngine {
 
   // Mallas internas ocultables en estado cerrado (<= 1°): 2020sink, grifo, manillas y mecanismos bajo encimera
   private interiorSubsurfaceMeshes: THREE.Mesh[] = [];
+  private sink2020Meshes: THREE.Mesh[] = [];
   private open40mmCutoutMesh: THREE.Mesh | null = null;
   private closedContinuousCapMesh: THREE.Mesh | null = null;
+  private depthPortalOccluderMesh: THREE.Mesh | null = null;
   private isInteriorCurrentlyRevealed: boolean | null = null;
+  private isPlacementReady = true; // false mientras escanea la encimera en cámara en vivo
 
   // Simulación de agua realista hacia el interior de 2020sink (-40 mm)
   private waterStreamMesh: THREE.Mesh | null = null;
@@ -279,7 +298,7 @@ export class iCLOMWebAREngine {
       if (res.ok) {
         const data = (await res.json()) as { files?: string[] };
         if (Array.isArray(data.files) && data.files.length > 0) {
-          const allowed = data.files.filter((f) => !isExcludedCountertop(f));
+          const allowed = data.files.filter((f) => !isExcludedPartName(f));
           const master = allowed.find((f) => f.toLowerCase().includes('master_2026'));
           filesToLoad = master ? [master] : allowed;
         }
@@ -318,15 +337,15 @@ export class iCLOMWebAREngine {
     this.sheetV2Materials = [matSheetV2];
 
     for (const fileName of filesToLoad) {
-      if (isExcludedCountertop(fileName)) continue;
+      if (isExcludedPartName(fileName)) continue;
 
       const gltf = await loader.loadAsync(`${baseUrl}/${encodeURIComponent(fileName)}`);
       const root = gltf.scene;
 
-      // Eliminamos cualquier nodo interno countertop 2020piece1 / countertop 2020piece 2 / countertop 2022piece
+      // Eliminamos cualquier nodo interno de countertops, ext tube, fluids tube o conducciones ocultas
       const toRemove: THREE.Object3D[] = [];
       root.traverse((obj) => {
-        if (isExcludedCountertop(obj.name)) {
+        if (isExcludedPartName(obj.name)) {
           toRemove.push(obj);
         }
       });
@@ -385,10 +404,18 @@ export class iCLOMWebAREngine {
             obj.material = matCncInox;
           }
 
-          // Cualquier pieza que NO sea Sheet V 1.0, Sheet V 2.0 o su botón enrasado superior
-          // (es decir: 2020sink, grifo, manillas y mecanismos internos) se oculta cuando doorAngle <= 1°
           if (!isSheetV1Mesh && !isSheetV2Mesh && !isFlushTopAccessory) {
             this.interiorSubsurfaceMeshes.push(obj);
+            if (lower.includes('2020sink')) {
+              // renderOrder = 2 para que el DepthPortalOccluder (renderOrder = 0) recorte todo el exterior
+              // de la cubeta 2020sink y SOLO se vea mirando a través de la abertura del hueco de la encimera
+              obj.renderOrder = 2;
+              this.sink2020Meshes.push(obj);
+            } else {
+              obj.renderOrder = 3;
+            }
+          } else {
+            obj.renderOrder = 3;
           }
         }
       });
@@ -443,26 +470,36 @@ export class iCLOMWebAREngine {
       cornerRadiusMeters: 0.032
     };
 
+    // 0) Máscara Oclusora de Profundidad tipo Portal (colorWrite=false, depthWrite=true, renderOrder=0)
+    // Oculta todo el exterior/panza de 2020sink bajo encimera para que el fregadero SOLO se vea a través del hueco
+    const portalGeo = buildDepthPortalOccluderGeometry(cutoutDims, 2.8);
+    const portalMat = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: true,
+      depthTest: true,
+      side: THREE.DoubleSide
+    });
+    this.depthPortalOccluderMesh = new THREE.Mesh(portalGeo, portalMat);
+    this.depthPortalOccluderMesh.renderOrder = 0;
+    this.diminishedGroup.add(this.depthPortalOccluderMesh);
+
     // 1) Malla con hueco abierto y canto vertical interior de 40 mm (visible cuando doorAngle > 1°)
-    const cutoutGeo = build40mmUndermountCutoutGeometry(cutoutDims);
+    const cutoutGeo = build40mmUndermountCutoutGeometry(cutoutDims, 0.24, 0.18);
     this.open40mmCutoutMesh = new THREE.Mesh(cutoutGeo, this.inpaintMaterial);
     this.open40mmCutoutMesh.receiveShadow = true;
     this.open40mmCutoutMesh.renderOrder = 1;
     this.diminishedGroup.add(this.open40mmCutoutMesh);
 
     // 2) Malla de tapa continua cerrada sin hueco abierto (visible cuando doorAngle <= 1°)
-    const closedCapGeo = buildClosedContinuousCountertopCapGeometry(cutoutDims);
+    const closedCapGeo = buildClosedContinuousCountertopCapGeometry(cutoutDims, 0.24, 0.18);
     this.closedContinuousCapMesh = new THREE.Mesh(closedCapGeo, this.inpaintMaterial);
     this.closedContinuousCapMesh.receiveShadow = true;
     this.closedContinuousCapMesh.renderOrder = 1;
     this.diminishedGroup.add(this.closedContinuousCapMesh);
 
-    // Parche vertical trasero de salpicadero limpio para borrar el cuerpo vertical del grifo viejo frente a la pared
-    const wallGeo = buildVerticalBacksplashInpaintGeometry(0.84, 0.46);
-    const wallMesh = new THREE.Mesh(wallGeo, this.inpaintMaterial);
-    wallMesh.position.set(0, 0, -(cutoutHalfZ + 0.14));
-    wallMesh.renderOrder = 1;
-    this.diminishedGroup.add(wallMesh);
+    // NOTA: Se ha eliminado el antiguo wallMesh rectangular vertical de 84x46 cm que creaba
+    // un rectángulo difuminado brillante detrás de iCLOM; el borrado del grifo convencional ahora
+    // se realiza de forma orgánica solo sobre la silueta detectada en KitchenVisionDetector.
 
     // Configuramos chorro laminar realista saliendo del aireador M24x1 del caño hacia el fondo de 2020sink (-40mm)
     this.setupWaterSimulation();
@@ -610,6 +647,9 @@ export class iCLOMWebAREngine {
     if (this.open40mmCutoutMesh) {
       this.open40mmCutoutMesh.visible = revealInteriorAndCutout;
     }
+    if (this.depthPortalOccluderMesh) {
+      this.depthPortalOccluderMesh.visible = revealInteriorAndCutout;
+    }
     if (this.closedContinuousCapMesh) {
       this.closedContinuousCapMesh.visible = !revealInteriorAndCutout;
     }
@@ -742,8 +782,89 @@ export class iCLOMWebAREngine {
    */
   public setComparisonAfterState(showWithICLOM: boolean): void {
     this.isShowingAfterICLOM = showWithICLOM;
-    this.anchorGroup.visible = showWithICLOM;
-    this.inpaintMaterial.uniforms.uGlobalWeight.value = showWithICLOM ? 1.0 : 0.0;
+    this.anchorGroup.visible = showWithICLOM && this.isPlacementReady;
+    this.inpaintMaterial.uniforms.uGlobalWeight.value = showWithICLOM && this.isPlacementReady ? 1.0 : 0.0;
+  }
+
+  /**
+   * Oculta por completo iCLOM (y 2020sink) mientras la cámara está escaneando/rastreando la encimera,
+   * y lo revela únicamente cuando se ha detectado el lugar de colocación.
+   */
+  public setScanningHideState(isScanning: boolean): void {
+    this.isPlacementReady = !isScanning;
+    if (isScanning) {
+      // Mientras busca el lugar reseteamos a estado cerrado (0°) para que al detectarlo aparezca cerrado tapando el hueco
+      this.isOpenTarget = false;
+      this.targetDoorAngle = 0;
+      this.currentDoorAngle = 0;
+      this.targetSpoutAngle = 0;
+      this.currentSpoutAngle = 0;
+      this.targetLeftCrank = 0;
+      this.currentLeftCrank = 0;
+      this.targetRightCrank = 0;
+      this.currentRightCrank = 0;
+      this.syncClosedVsOpenVisibility(false);
+      this.emitKinematics();
+    }
+    this.anchorGroup.visible = this.isShowingAfterICLOM && this.isPlacementReady;
+    this.inpaintMaterial.uniforms.uGlobalWeight.value = this.anchorGroup.visible ? 1.0 : 0.0;
+  }
+
+  /**
+   * Posiciona automáticamente iCLOM cerrado sobre la coordenada normalizada (0..1) del fregadero/encimera detectado por visión.
+   */
+  public placeAtNormalizedScreenTarget(normX: number, normY: number, detectedNormWidth?: number): void {
+    this.pointerNDC.x = normX * 2 - 1;
+    this.pointerNDC.y = -(normY * 2 - 1);
+    this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+
+    if (this.raycaster.ray.intersectPlane(this.countertopMathPlane, this.planeHitPoint)) {
+      this.anchorGroup.position.x = THREE.MathUtils.clamp(this.planeHitPoint.x, -0.55, 0.55);
+      this.anchorGroup.position.z = THREE.MathUtils.clamp(this.planeHitPoint.z, -0.45, 0.45);
+    } else {
+      this.anchorGroup.position.set(0, 0, 0);
+    }
+
+    if (typeof detectedNormWidth === 'number' && detectedNormWidth > 0.15) {
+      // Escala proporcional suave para cubrir con holgura el hueco del fregadero detectado
+      const adaptiveScale = THREE.MathUtils.clamp(detectedNormWidth / 0.44, 0.82, 1.28);
+      this.anchorGroup.scale.setScalar(adaptiveScale);
+    } else {
+      this.anchorGroup.scale.setScalar(1.0);
+    }
+
+    this.setScanningHideState(false);
+  }
+
+  /**
+   * Aplica micro-desplazamiento del seguimiento óptico para mantener el anclaje en cámara en vivo.
+   */
+  public applyOpticalTrackingDelta(deltaNormX: number, deltaNormY: number): void {
+    if (!this.isPlacementReady) return;
+
+    // Proyectamos la posición 3D actual a pantalla, sumamos el delta óptico y reproyectamos al plano y=0
+    const projected = this.anchorGroup.position.clone().project(this.camera);
+    const nextNormX = THREE.MathUtils.clamp((projected.x * 0.5 + 0.5) + deltaNormX, 0.12, 0.88);
+    const nextNormY = THREE.MathUtils.clamp((-projected.y * 0.5 + 0.5) + deltaNormY, 0.18, 0.86);
+
+    this.pointerNDC.x = nextNormX * 2 - 1;
+    this.pointerNDC.y = -(nextNormY * 2 - 1);
+    this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+    if (this.raycaster.ray.intersectPlane(this.countertopMathPlane, this.planeHitPoint)) {
+      this.anchorGroup.position.x = THREE.MathUtils.lerp(this.anchorGroup.position.x, this.planeHitPoint.x, 0.65);
+      this.anchorGroup.position.z = THREE.MathUtils.lerp(this.anchorGroup.position.z, this.planeHitPoint.z, 0.65);
+    }
+  }
+
+  /**
+   * Devuelve la posición actual del ancla en coordenadas normalizadas (0..1) de pantalla.
+   */
+  public getAnchorScreenNormalized(): { normX: number; normY: number } {
+    const projected = this.anchorGroup.position.clone().project(this.camera);
+    return {
+      normX: projected.x * 0.5 + 0.5,
+      normY: -projected.y * 0.5 + 0.5
+    };
   }
 
   private emitKinematics(): void {
@@ -870,8 +991,10 @@ export class iCLOMWebAREngine {
       this.pointerNDC.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       this.raycaster.setFromCamera(this.pointerNDC, this.camera);
       if (this.raycaster.ray.intersectPlane(this.countertopMathPlane, this.planeHitPoint)) {
-        this.anchorGroup.position.x = THREE.MathUtils.clamp(this.planeHitPoint.x, -0.45, 0.45);
-        this.anchorGroup.position.z = THREE.MathUtils.clamp(this.planeHitPoint.z, -0.35, 0.35);
+        this.anchorGroup.position.x = THREE.MathUtils.clamp(this.planeHitPoint.x, -0.55, 0.55);
+        this.anchorGroup.position.z = THREE.MathUtils.clamp(this.planeHitPoint.z, -0.45, 0.45);
+        const norm = this.getAnchorScreenNormalized();
+        this.callbacks.onManualAnchorMove?.(norm.normX, norm.normY);
       }
     } else if (this.dragMode === 'orbit') {
       this.camOrbitYaw -= dx * 0.006;

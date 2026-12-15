@@ -35,7 +35,7 @@ namespace iCLOM.MixVR
         [Tooltip("Capa de renderizado asignada a todas las piezas instanciadas del ensamblaje iCLOM.")]
         [SerializeField] private int iclomProductLayer = 9;
 
-        [Header("Reglas Estrictas de Exclusión de Piezas de Encimera")]
+        [Header("Reglas Estrictas de Exclusión de Piezas de Encimera y Tubos Ocultos")]
         [Tooltip("Cualquier archivo .glb o subnodo interno cuyo nombre coincida con estos patrones será ignorado/eliminado por completo.")]
         [SerializeField] private string[] excludedCountertopPatterns = new string[]
         {
@@ -46,7 +46,21 @@ namespace iCLOM.MixVR
             "countertop 2022piece1",
             "countertop 2022piece 2",
             "encimera_con_mueble",
-            "mueble iclom"
+            "mueble iclom",
+            "ext tube",
+            "ext_tube",
+            "fluids tube",
+            "fluids_tube",
+            "fluids side",
+            "din 471 fluids tube",
+            "et2022",
+            "ft2022",
+            "et5x10",
+            "ft5x10",
+            "ext washer",
+            "inner pipe",
+            "latiguillo",
+            "pvc desague"
         };
 
         [Header("Prevención de Solapamiento en Carpetas Mixtas")]
